@@ -1,0 +1,12 @@
+.DS_Store
+.venv/
+**/.build/
+**/__pycache__/
+*.py[cod]
+*.xcuserstate
+DerivedData/
+dist/
+*.flac
+*.wav
+*.mp3
+*.m4a
