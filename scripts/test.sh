@@ -10,8 +10,8 @@ cd "$DIR"
 
 echo "1. Testing Python Analysis Engine..."
 source .venv/bin/activate
-PYTHONPATH=analysis-engine python analysis-engine/test_yin.py
-PYTHONPATH=analysis-engine python analysis-engine/test_segmenter.py
+python scripts/generate_fixtures.py
+python -m pytest -q analysis-engine/test_{yin,segmenter,music_context,import,transcribe_lyrics,practice_key}.py
 
 echo "2. Testing Voice Science DSP Extractor (Phase 1)..."
 PYTHONPATH=analysis-engine python analysis-engine/test_dsp_extractor.py

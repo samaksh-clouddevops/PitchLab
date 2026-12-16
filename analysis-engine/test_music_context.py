@@ -5,7 +5,16 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from pitch_analysis.music_context import estimate_music_context, estimate_beat_offset
+from pitch_analysis.music_context import estimate_music_context, estimate_beat_offset, _downsample
+
+
+def test_decimation_rejects_aliases_without_moving_the_signal():
+    sr = 44100
+    t = np.arange(sr) / sr
+    voice = np.sin(2 * np.pi * 440 * t)
+    signal, rate = _downsample(voice + np.sin(2 * np.pi * 10000 * t), sr)
+    assert rate == 11025
+    assert np.max(np.abs(signal[20:-20] - voice[::4][20:-20])) < 0.005
 
 
 def test_jahaan_acoustic_context_when_download_is_available():

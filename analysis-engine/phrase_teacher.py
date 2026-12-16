@@ -54,6 +54,7 @@ def _available_model() -> str:
 
 def _lesson_prompt(evidence: dict[str, Any]) -> str:
     return f"""You are PitchLab, a careful singing practice teacher. Explain one phrase using only the supplied measured evidence.
+This is the reference recording, not the learner's take. Do not evaluate the learner or discuss register, vowels, jaw or mouth opening.
 Do not infer anatomy, vocal-cavity use, breath support, strain, emotion, style, or intent. Do not describe timbre or use adjectives such as clear, bright, soft, airy, strong, or smooth; no timbre or loudness evidence was supplied. You may describe note movement, range, note duration, timing, and listed acoustic technique markers only.
 The overview must explain the measured note movement. The listening cue must refer to a supplied marker or explicitly say no technique marker was detected, then point to a measurable note event. The practice step must tell the learner to hum or sing the actual note sequence slowly and attend to a specific duration or transition in the data. Do not merely print the note names. Keep each field to one short sentence.
 Return only JSON matching this schema:
@@ -83,7 +84,11 @@ def generate_lesson(evidence: dict[str, Any]) -> dict[str, Any]:
     required = ("overview", "listen_for", "practice_step", "evidence_note")
     if not isinstance(lesson, dict) or any(not isinstance(lesson.get(key), str) or not lesson[key].strip() for key in required):
         raise RuntimeError("The local model returned an incomplete lesson. Please try again.")
-    unsupported_terms = ("vocal fold", "vocal cord", "larynx", "diaphragm", "soft palate", "nasal cavity", "throat", "breath support", "bright", "airy", "breathy", "smooth", "clear", "strong", "soft")
+    unsupported_terms = (
+        "vocal fold", "vocal cord", "larynx", "diaphragm", "soft palate", "nasal cavity", "throat",
+        "breath support", "bright", "airy", "breathy", "smooth", "clear", "strong", "soft",
+        "register", "vowel", "jaw", "mouth", "tongue", "chest voice", "head voice", "mixed voice", "falsetto",
+    )
     text = " ".join(lesson[key].lower() for key in required)
     if any(term in text for term in unsupported_terms):
         raise RuntimeError("The local model made an unsupported vocal-technique claim. Please generate the lesson again.")

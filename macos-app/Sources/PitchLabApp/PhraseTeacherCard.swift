@@ -42,7 +42,7 @@ struct PhraseTeacherCard: View {
 
                     if !markers.isEmpty {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("Detected vocal moments").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                            Text("In the recording").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                             ForEach(markers) { marker in
                                 Button {
                                     onSeek(marker.start_time)
@@ -98,7 +98,7 @@ struct PhraseTeacherCard: View {
             } label: {
                 HStack(spacing: 7) {
                     Image(systemName: "graduationcap.fill").foregroundStyle(PitchLabDesign.accent)
-                    Text("Phrase lesson · \(phraseNumber)").font(.subheadline.weight(.semibold))
+                    Text("Recording · Phrase \(phraseNumber)").font(.subheadline.weight(.semibold))
                     Spacer()
                     if let bpm { Text("\(Int(bpm.rounded())) BPM").font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
                 }
@@ -132,29 +132,8 @@ struct PhraseTeacherCard: View {
 }
 
 enum PhraseTeacherService {
-    static func generate(evidence: Data, python: URL, environment: [String: String], script: URL) async throws -> PhraseTeacherLesson {
-        try await Task.detached(priority: .userInitiated) {
-            let process = Process()
-            process.executableURL = python
-            process.environment = environment
-            process.arguments = [script.path]
-            let input = Pipe()
-            let output = Pipe()
-            let error = Pipe()
-            process.standardInput = input
-            process.standardOutput = output
-            process.standardError = error
-            try process.run()
-            input.fileHandleForWriting.write(evidence)
-            try input.fileHandleForWriting.close()
-            process.waitUntilExit()
-            let outputData = output.fileHandleForReading.readDataToEndOfFile()
-            let errorData = error.fileHandleForReading.readDataToEndOfFile()
-            guard process.terminationStatus == 0 else {
-                let detail = String(data: errorData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                throw NSError(domain: "PitchLabPhraseTeacher", code: Int(process.terminationStatus), userInfo: [NSLocalizedDescriptionKey: detail?.isEmpty == false ? detail! : "The local phrase teacher could not generate a lesson."])
-            }
-            return try JSONDecoder().decode(PhraseTeacherLesson.self, from: outputData)
-        }.value
+    static func generate(evidence: Data) async throws -> PhraseTeacherLesson {
+        let data = try await LocalPythonRuntime.run("phrase_teacher.py", input: evidence)
+        return try JSONDecoder().decode(PhraseTeacherLesson.self, from: data)
     }
 }

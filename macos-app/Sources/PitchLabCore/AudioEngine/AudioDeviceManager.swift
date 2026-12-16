@@ -18,8 +18,12 @@ public struct AudioDeviceDescriptor: Identifiable, Equatable, Sendable {
 
 public enum AudioDeviceManager {
     public static var defaultInputDeviceID: AudioDeviceID? {
+        defaultDeviceID(kAudioHardwarePropertyDefaultInputDevice)
+    }
+
+    private static func defaultDeviceID(_ selector: AudioObjectPropertySelector) -> AudioDeviceID? {
         var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mSelector: selector,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
@@ -28,6 +32,17 @@ public enum AudioDeviceManager {
         guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &byteCount, &deviceID) == noErr,
               deviceID != kAudioObjectUnknown else { return nil }
         return deviceID
+    }
+
+    /// Resolve system defaults when opening Settings and starting each capture.
+    public static func timingKey(input: String, output: String) -> String {
+        func uid(_ selection: String, _ selector: AudioObjectPropertySelector) -> String {
+            guard selection.isEmpty, let id = defaultDeviceID(selector) else { return selection }
+            return stringProperty(id, selector: kAudioDevicePropertyDeviceUID) ?? selection
+        }
+        return PracticeCaptureTiming.settingsKey(
+            input: uid(input, kAudioHardwarePropertyDefaultInputDevice),
+            output: uid(output, kAudioHardwarePropertyDefaultOutputDevice))
     }
 
     public static func devices() -> [AudioDeviceDescriptor] {

@@ -37,9 +37,13 @@ def test_generated_lesson_is_local_and_has_required_fields():
     assert lesson["practice_step"] == completion["practice_step"]
 
 
-def test_unsupported_anatomy_claim_is_rejected():
+@pytest.mark.parametrize("claim", [
+    "You use your soft palate here.", "Wrong register.", "Use head voice.",
+    "Your vowel is too wide.", "Open your mouth more.", "Relax your jaw.",
+])
+def test_unsupported_anatomy_claim_is_rejected(claim):
     completion = {
-        "overview": "You use your soft palate here.",
+        "overview": claim,
         "listen_for": "Listen carefully.",
         "practice_step": "Sing the note.",
         "evidence_note": "This is certain.",

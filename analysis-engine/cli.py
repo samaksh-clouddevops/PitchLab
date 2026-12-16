@@ -19,7 +19,7 @@ def report_progress(stage: str, message: str, percent: int | None = None):
     payload = {"stage": stage, "message": message, "percent": percent}
     print("PITCHLAB_PROGRESS|" + json.dumps(payload), file=sys.stderr, flush=True)
 
-def analyze_song(audio_path: str, output_dir: str, mode: str = "demucs_local"):
+def analyze_song(audio_path: str, output_dir: str, mode: str = "demucs_local", max_phrase_seconds: float = 12.0):
     report_progress("prepare", "Opening audio and checking its format")
     file_hash = compute_file_hash(audio_path)
     audio, sr = load_audio(audio_path)
@@ -28,11 +28,15 @@ def analyze_song(audio_path: str, output_dir: str, mode: str = "demucs_local"):
     # Keep an app-playable local copy of the original mix alongside the stems.
     original_mix_path = os.path.join(output_dir, "original_mix.wav")
     os.makedirs(output_dir, exist_ok=True)
-    sf.write(original_mix_path, audio, sr, subtype="PCM_24")
+    if os.path.realpath(original_mix_path) == os.path.realpath(audio_path):
+        raise ValueError("Choose an output directory separate from your source mix.")
+    sf.write(original_mix_path, audio, sr, subtype="FLOAT")
+    if audio.ndim == 2:
+        audio = audio.mean(axis=1)
 
     # 1. Separation / Isolation
     report_progress("separation", "Separating the vocal from the accompaniment", 0)
-    vocal_stem, inst_stem = separate_vocals(audio_path, output_dir, mode=mode)
+    vocal_stem, inst_stem = separate_vocals(original_mix_path, output_dir, mode=mode)
     
     # 2. Continuous Pitch Analysis on Vocal Stem
     report_progress("pitch", "Following the vocal’s continuous pitch")
@@ -40,7 +44,8 @@ def analyze_song(audio_path: str, output_dir: str, mode: str = "demucs_local"):
     if len(vocal_audio.shape) > 1:
         vocal_audio = np.mean(vocal_audio, axis=1)
         
-    times, f0, conf = fast_yin(vocal_audio, vocal_sr)
+    times, f0, conf = fast_yin(vocal_audio, vocal_sr, frame_length=max(2048, round(vocal_sr * 0.04)),
+                               hop_length=max(1, round(vocal_sr * 0.01)))
     
     # Format pitch contour (downsample for efficient UI rendering if needed)
     # We round to 3 decimals to keep IPC JSON compact and rapid
@@ -51,7 +56,7 @@ def analyze_song(audio_path: str, output_dir: str, mode: str = "demucs_local"):
             "c": round(float(c), 2)
         }
         for t, f, c in zip(times, f0, conf)
-        if f > 0 or c > 0.3
+        if f > 0
     ]
 
     # 3. Note Events Extraction
@@ -68,7 +73,7 @@ def analyze_song(audio_path: str, output_dir: str, mode: str = "demucs_local"):
 
     # 4. Song Structure & Practice Phrases
     report_progress("structure", "Grouping the melody into practice phrases")
-    phrases = segment_song_structure(duration, notes)
+    phrases = segment_song_structure(duration, notes, max_phrase_seconds)
     report_progress("context", "Estimating scale and tempo")
     music_context = estimate_music_context(audio, sr)
 
@@ -79,6 +84,7 @@ def analyze_song(audio_path: str, output_dir: str, mode: str = "demucs_local"):
 
     result = {
         "status": "success",
+        "separation_mode": mode,
         "file_hash": file_hash,
         "audio_path": os.path.abspath(audio_path),
         "original_mix_path": os.path.abspath(original_mix_path),
@@ -110,11 +116,12 @@ def main():
     parser = argparse.ArgumentParser(description="PitchLab Audio Analysis Engine")
     parser.add_argument("--audio", required=True, help="Path to input audio file")
     parser.add_argument("--outdir", required=True, help="Output directory for stems and JSON")
+    parser.add_argument("--max-phrase-seconds", type=float, default=12.0)
     parser.add_argument("--mode", default="demucs_local", choices=["isolated_vocal", "center_cancel", "demucs_local"])
     args = parser.parse_args()
 
     try:
-        res = analyze_song(args.audio, args.outdir, args.mode)
+        analyze_song(args.audio, args.outdir, args.mode, args.max_phrase_seconds)
         # Emit single structured line for Swift parent process
         print(json.dumps({"type": "complete", "analysis_path": os.path.abspath(os.path.join(args.outdir, "analysis.json"))}))
     except Exception as e:

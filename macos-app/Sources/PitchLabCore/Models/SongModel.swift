@@ -79,6 +79,7 @@ public struct VocalRange: Codable, Sendable {
 
 public struct SongAnalysis: Codable, Sendable {
     public let status: String
+    public let separation_mode: String?
     public let file_hash: String
     public let audio_path: String
     public let original_mix_path: String?

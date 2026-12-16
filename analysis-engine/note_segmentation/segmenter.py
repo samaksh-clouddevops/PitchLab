@@ -3,6 +3,33 @@ import numpy as np
 from pitch_analysis.yin import hz_to_midi, midi_to_note_name, midi_to_hz
 
 
+def _boundary_pitches(pitches: np.ndarray, step: float, tolerance: float) -> np.ndarray:
+    """Follow the center of repeated smooth swings only for finding note edges."""
+    if step <= 0:
+        return pitches
+    width = max(5, 2 * round(0.2 / step) + 1)
+    result = pitches.copy()
+    # Never average across a rest or an abrupt step, even inside a trill.
+    breaks = np.flatnonzero(np.abs(np.diff(pitches)) > tolerance) + 1
+    edges = np.r_[0, breaks, len(pitches)]
+    for left, right in zip(edges, edges[1:]):
+        if right - left < width or pitches[left] == 0:
+            continue
+        run = pitches[left:right]
+        windows = np.lib.stride_tricks.sliding_window_view(run, width)
+        span = np.ptp(windows, axis=1)
+        motion = np.lib.stride_tricks.sliding_window_view(np.abs(np.diff(run)), width - 1)
+        # A slide traverses its range once. Vibrato traverses it several times
+        # and keeps moving, unlike alternating notes with flat plateaus.
+        moving = np.mean(motion > 5 * step, axis=1)  # fraction above 5 semitones/s
+        swings = ((span >= tolerance) & (span <= 1.8)
+                  & (motion.sum(axis=1) >= 2.5 * span) & (moving > 0.5))
+        if np.any(swings):
+            indices = np.clip(np.arange(len(run)) - width // 2, 0, len(windows) - 1)
+            result[left:right] = np.where(swings[indices], windows.mean(axis=1)[indices], run)
+    return result
+
+
 def segment_pitch_to_notes(
     times: np.ndarray,
     f0: np.ndarray,
@@ -26,6 +53,7 @@ def segment_pitch_to_notes(
             if abs(pitches[i] - neighbors) > 1.2 and abs(pitches[i - 1] - pitches[i + 1]) < 0.35:
                 pitches[i] = neighbors
 
+    boundaries = _boundary_pitches(pitches, step, pitch_tolerance_semitones)
     events: List[Dict[str, Any]] = []
     start: int | None = None
     values: list[float] = []
@@ -34,15 +62,19 @@ def segment_pitch_to_notes(
     def finish(end_index: int) -> None:
         nonlocal start, values, confs
         if start is not None and values:
-            duration = float(times[end_index] - times[start] + step)
+            # Frame centers define half-open intervals; round the edges once.
+            left = round(max(0.0, float(times[start] - step / 2)), 3)
+            right = round(float(times[end_index] + step / 2), 3)
+            duration = round(right - left, 3)
             if duration >= min_duration:
-                median = float(np.median(values))
+                # Measure the actual pitch, not the smoothed boundary signal.
+                median = float(np.median(pitches[start:end_index + 1]))
                 midi = int(round(median))
                 frequency = float(midi_to_hz(median))
                 target = float(midi_to_hz(midi))
                 events.append({
-                    "start_time": round(float(times[start]), 3),
-                    "end_time": round(float(times[end_index]), 3),
+                    "start_time": left,
+                    "end_time": right,
                     "duration": round(duration, 3),
                     "midi_note": midi,
                     "fractional_midi": round(median, 2),
@@ -54,7 +86,7 @@ def segment_pitch_to_notes(
                 })
         start, values, confs = None, [], []
 
-    for i, pitch in enumerate(pitches):
+    for i, pitch in enumerate(boundaries):
         if pitch <= 0:
             finish(i - 1)
             continue
@@ -81,13 +113,13 @@ def segment_pitch_to_notes(
             following = events[index]
             previous = cleaned[-1]
             previous["end_time"] = following["end_time"]
-            previous["duration"] = round(previous["end_time"] - previous["start_time"] + step, 3)
+            previous["duration"] = round(previous["end_time"] - previous["start_time"], 3)
             index += 1
             continue
         if cleaned and event["midi_note"] == cleaned[-1]["midi_note"] and event["start_time"] - cleaned[-1]["end_time"] <= 0.06:
             previous = cleaned[-1]
             previous["end_time"] = event["end_time"]
-            previous["duration"] = round(previous["end_time"] - previous["start_time"] + step, 3)
+            previous["duration"] = round(previous["end_time"] - previous["start_time"], 3)
             previous["average_confidence"] = round((previous["average_confidence"] + event["average_confidence"]) / 2, 2)
             index += 1
             continue

@@ -22,6 +22,30 @@ struct PitchLabCoreTests {
         }
     }
 
+    @Test("A strong second harmonic is distinct from a real octave jump")
+    func testWeakFundamentalAndOctaveJump() {
+        for rate in [44100.0, 48000.0] {
+            for hz in [82.41, 196.0, 392.0] {
+                let tracker = RealtimePitchTracker(sampleRate: Float(rate), bufferSize: 2048)
+                for upper in [false, true] {
+                    var samples = [Float](repeating: 0, count: 2048)
+                    for i in samples.indices {
+                        let angle = 2 * Double.pi * hz * Double(i) / rate
+                        let lowerPartials = 0.09 * sin(angle) + 0.05 * sin(3 * angle)
+                        let partials = upper ? 0.15 * sin(4 * angle) : lowerPartials
+                        samples[i] = Float(0.5 * sin(2 * angle) + partials)
+                    }
+                    let result = samples.withUnsafeBufferPointer {
+                        tracker.process(samples: $0.baseAddress!, count: $0.count)
+                    }
+                    let expected = upper ? 2 * hz : hz
+                    #expect(result.confidence > 0.9)
+                    #expect(abs(PitchScorer.centsDeviation(userHz: Double(result.f0), refHz: expected)) < 3)
+                }
+            }
+        }
+    }
+
     @Test("Accurate 261.63Hz C4 Pitch Detection")
     func testPitchDetectionC4() {
         let tracker = RealtimePitchTracker(sampleRate: 48000.0, bufferSize: 2048)
@@ -85,7 +109,8 @@ struct PitchLabCoreTests {
     @Test("Metronome beat clock follows song position and slowed playback")
     func testMetronomeBeatClock() {
         var clock = MetronomeBeatClock(bpm: 120, startingAt: 0)
-        #expect(clock.nextTick(mediaTime: 0.41, playbackRate: 1) == nil)
+        let earlyTick = clock.nextTick(mediaTime: 0.41, playbackRate: 1)
+        #expect(earlyTick == nil)
         let first = clock.nextTick(mediaTime: 0.46, playbackRate: 1)
         #expect(first?.beatIndex == 1)
         #expect(abs((first?.delay ?? 0) - 0.04) < 0.001)
@@ -116,11 +141,7 @@ struct PitchLabCoreTests {
         )
         
         // Accurate singing (442 Hz = ~7.8 cents sharp, well within intermediate 30c)
-        let accurateContour = [
-            (time: 0.1, f0: 442.0),
-            (time: 0.3, f0: 441.0),
-            (time: 0.5, f0: 440.0)
-        ]
+        let accurateContour = (0..<25).map { (time: Double($0) * 0.04, f0: 442.0) }
         let result = PitchScorer.evaluateAttempt(userContour: accurateContour, targetNotes: [note], tolerance: .intermediate)
         #expect(result.pitchAccuracy == 100.0)
         #expect(result.overallScore > 90.0)
@@ -149,6 +170,21 @@ struct PitchLabCoreTests {
             #expect(sessions.first?.phraseName == "Verse")
             #expect(sessions.first?.result.noteResults.first?.noteName == "A4")
             #expect(sessions.first?.result.pitchAccuracy == score.pitchAccuracy)
+            let first = try #require(sessions.first)
+            #expect(first.result.feltComfortable == nil)
+            _ = try reopened.setComfort(true, for: first)
+            try reopened.save(songName: "Ground Truth", fileHash: "hash-1", phraseName: "Chorus", result: score)
+            let history = try PracticeSessionStore(databaseURL: database)
+            #expect(try history.recentSessions(limit: 1).first?.phraseName == "Chorus")
+            #expect(try history.recentSessions(limit: 1).first?.result.feltComfortable == nil)
+            let rated = try #require(history.recentSessions(limit: 1, offset: 1).first)
+            #expect(rated.result.feltComfortable == true && rated.result.pitchAccuracy == score.pitchAccuracy)
+            _ = try history.setComfort(false, for: rated)
+            #expect(try reopened.recentSessions(limit: 1, offset: 1).first?.result.feltComfortable == false)
+            _ = try history.setComfort(nil, for: rated)
+            #expect(try reopened.recentSessions(limit: 1, offset: 1).first?.result.feltComfortable == nil)
+            #expect(try history.recentSessions(limit: 1, offset: 1).first?.id == sessions.first?.id)
+            #expect(try history.recentSessions(limit: 1, offset: 2).isEmpty)
         }
     }
 
@@ -184,7 +220,7 @@ struct PitchLabCoreTests {
         let score = PitchScorer.evaluateAttempt(userContour: attempt, targetNotes: targets)
         #expect(score.pitchAccuracy == 100)
         #expect(abs((score.alignmentOffset ?? 0) + 0.3) < 0.03)
-        #expect(score.timingAccuracy > 90)
+        #expect(score.timingAccuracy == 0) // pitch alignment must not excuse a 300 ms delay
     }
 
     @Test("Phrase evaluation aligns a start delayed by more than half a second")
@@ -225,6 +261,37 @@ struct PitchLabCoreTests {
         #expect(score.pitchAccuracy == 0)
         #expect(score.noteResults.first?.voicedFrameCount == 0)
         #expect(score.feedback.contains("microphone"))
+    }
+
+    @Test("Scoring uses recorded pitch, not a quantized key, with optional octave matching")
+    func testRecordedReference() {
+        let note = NoteEvent(start_time: 0, end_time: 1, duration: 1, midi_note: 69, fractional_midi: 69.38, note_name: "A4", frequency_hz: 450, target_frequency_hz: 440, pitch_deviation_cents: 38.9, average_confidence: 1)
+        let take = [(time: 0.0, f0: 450.0), (time: 0.1, f0: 450.0)]
+        #expect(PitchScorer.evaluateAttempt(userContour: take, targetNotes: [note], tolerance: .advanced).pitchAccuracy == 100)
+        let lower = take.map { (time: $0.time, f0: $0.f0 / 2) }
+        #expect(PitchScorer.evaluateAttempt(userContour: lower, targetNotes: [note]).pitchAccuracy == 0)
+        #expect(PitchScorer.evaluateAttempt(userContour: lower, targetNotes: [note], matchOctaves: true).pitchAccuracy == 100)
+        let piano = take.map { (time: $0.time, f0: 440.0) }
+        #expect(PitchScorer.evaluateAttempt(userContour: piano, targetNotes: [note], tolerance: SkillLevel(profileTier: "Beginner")).pitchAccuracy == 100)
+        #expect(PitchScorer.evaluateAttempt(userContour: piano, targetNotes: [note], tolerance: .intermediate).pitchAccuracy == 0)
+        let reference = piano.map { PitchContourPoint(t: $0.time, f0: $0.f0, c: 1) }
+        #expect(PitchScorer.evaluateAttempt(userContour: piano, targetNotes: [note], tolerance: .advanced, referenceContour: reference).pitchAccuracy == 100)
+        #expect(PitchScorer.evaluateAttempt(userContour: take, targetNotes: []).overallScore == 0)
+    }
+
+    @Test("Auto input finds a microphone on channel two")
+    func testChannelSelection() {
+        var silent = [Float](repeating: 0, count: 128)
+        var active = (0..<128).map { Float(sin(2 * Double.pi * 440 * Double($0) / 48000)) }
+        silent.withUnsafeMutableBufferPointer { first in
+            active.withUnsafeMutableBufferPointer { second in
+                let inputs = [first.baseAddress!, second.baseAddress!]
+                let selected = inputs.withUnsafeBufferPointer { channels in
+                    AudioEngineManager.strongestChannel(channels.baseAddress!, count: 2, frames: 128)
+                }
+                #expect(selected == 1)
+            }
+        }
     }
 
     @Test("MIDI export writes tempo, key, and vocal note events")

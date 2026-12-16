@@ -26,8 +26,27 @@ private enum Destination: String, CaseIterable, Identifiable {
 
 private enum PracticeSidebarTab: String, CaseIterable, Identifiable {
     case lesson = "Lesson"
+    case today = "Today"
+    case mastery = "Mastery"
     case lyrics = "Lyrics"
     var id: String { rawValue }
+}
+
+private struct MicrophoneTimingSettings: View {
+    @AppStorage private var delay: Int
+
+    init(key: String) {
+        _delay = AppStorage(wrappedValue: 0, key)
+    }
+
+    var body: some View {
+        Section("Microphone timing") {
+            Stepper("Device delay: \(delay) ms", value: $delay, in: PracticeCaptureTiming.limits, step: 5)
+            Text("If your pitch trace consistently appears late, increase the delay. If early, decrease it. Saved for this microphone and playback device.")
+                .font(.caption).foregroundStyle(.secondary)
+            Button("Reset to 0 ms") { delay = 0 }.disabled(delay == 0)
+        }
+    }
 }
 
 private struct AudioSettingsView: View {
@@ -35,6 +54,10 @@ private struct AudioSettingsView: View {
     let onOutputChange: (String?) throws -> Void
     @AppStorage("pitchlab.audioInputUID") private var inputUID = ""
     @AppStorage("pitchlab.audioOutputUID") private var outputUID = ""
+    @AppStorage(LocalPythonRuntime.environmentKey) private var environmentFolder = ""
+    @AppStorage("pitchlab.inputChannel") private var inputChannel = 0
+    @AppStorage("pitchlab.skillTier") private var skillTier = ""
+    @AppStorage("pitchlab.matchOctaves") private var matchOctaves = false
     @State private var devices: [AudioDeviceDescriptor] = []
     @State private var errorMessage: String?
 
@@ -48,8 +71,19 @@ private struct AudioSettingsView: View {
                     Text("System default").tag("")
                     ForEach(inputDevices) { device in Text(device.name).tag(device.id) }
                 }
-                Text("Used for live pitch tracking while you sing.")
+                Stepper(inputChannel == 0 ? "Channel: Automatic" : "Channel: \(inputChannel)", value: $inputChannel, in: 0...128)
+                Text("Automatic uses the strongest input. Choose a channel for a multi-input interface.")
                     .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Scoring") {
+                Picker("Pitch tolerance", selection: $skillTier) {
+                    Text("Use vocal profile").tag("")
+                    ForEach(SkillLevel.allCases, id: \.rawValue) { level in
+                        let name = String(describing: level).capitalized
+                        Text("\(name) (±\(Int(level.rawValue))¢)").tag(name)
+                    }
+                }
+                Toggle("Accept matching notes in other octaves", isOn: $matchOctaves)
             }
             Section("Audio output") {
                 Picker("Playback device", selection: $outputUID) {
@@ -58,6 +92,18 @@ private struct AudioSettingsView: View {
                 }
                 Text("Used for song playback and synced metronome clicks.")
                     .font(.caption).foregroundStyle(.secondary)
+            }
+            let key = AudioDeviceManager.timingKey(input: inputUID, output: outputUID)
+            MicrophoneTimingSettings(key: key).id(key)
+            Section("Analysis engine") {
+                Text(environmentFolder.isEmpty ? "Automatic: PitchLab project or Application Support" : environmentFolder)
+                    .font(.caption).textSelection(.enabled)
+                HStack {
+                    Button("Choose Python environment…") { chooseEnvironment() }
+                    if !environmentFolder.isEmpty {
+                        Button("Use automatic discovery") { environmentFolder = ""; errorMessage = nil }
+                    }
+                }
             }
             if let errorMessage {
                 Section { Label(errorMessage, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange) }
@@ -89,6 +135,21 @@ private struct AudioSettingsView: View {
                 errorMessage = nil
             } catch { errorMessage = error.localizedDescription }
         }
+    }
+
+    private func chooseEnvironment() {
+        let panel = NSOpenPanel()
+        panel.title = "Select your PitchLab project folder or Python 3.11 virtual environment"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.showsHiddenFiles = true
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+        guard let python = LocalPythonRuntime.interpreter(in: folder) else {
+            errorMessage = "No working Python executable found. Select a folder containing .venv or the virtual environment itself."
+            return
+        }
+        environmentFolder = python.deletingLastPathComponent().deletingLastPathComponent().path
+        errorMessage = nil
     }
 
     private func refreshDevices() {
@@ -233,60 +294,52 @@ struct PitchLabApp: App {
 
 private extension Notification.Name { static let pitchLabImport = Notification.Name("pitchLabImport") }
 
-private struct LocalPythonRuntime {
-    let executableURL: URL
-    let environment: [String: String]
-
-    init(root: URL) {
-        let venv = root.appendingPathComponent(".venv", isDirectory: true)
-        let configURL = venv.appendingPathComponent("pyvenv.cfg")
-        let config = (try? String(contentsOf: configURL, encoding: .utf8)) ?? ""
-        let fields = Dictionary(uniqueKeysWithValues: config.split(whereSeparator: \.isNewline).compactMap { line -> (String, String)? in
-            let parts = line.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
-            guard parts.count == 2 else { return nil }
-            return (parts[0], parts[1])
-        })
-        let version = fields["version"].map { $0.split(separator: ".").prefix(2).joined(separator: ".") } ?? "3.11"
-        let sitePackages = venv.appendingPathComponent("lib/python\(version)/site-packages", isDirectory: true)
-        let configuredExecutable = fields["executable"].map { URL(fileURLWithPath: $0) }
-        if let configuredExecutable, FileManager.default.isExecutableFile(atPath: configuredExecutable.path) {
-            executableURL = configuredExecutable
-            environment = [
-                "HOME": NSHomeDirectory(),
-                "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-                "TMPDIR": NSTemporaryDirectory(),
-                "PYTHONPATH": sitePackages.path,
-                "PYTHONNOUSERSITE": "1",
-                "PYTHONUNBUFFERED": "1"
-            ]
-        } else {
-            executableURL = venv.appendingPathComponent("bin/python")
-            environment = [
-                "HOME": NSHomeDirectory(),
-                "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-                "TMPDIR": NSTemporaryDirectory(),
-                "PYTHONNOUSERSITE": "1",
-                "PYTHONUNBUFFERED": "1"
-            ]
-        }
-    }
-}
-
 struct ContentView: View {
     @State private var selection: Destination = .home
     @State private var analysis: SongAnalysis?
+    @State private var originalSong: SongAnalysis?
+    @State private var keyRender: PracticeKeyRender?
+    @State private var keyPreview: PracticeKeyRender?
+    @State private var previewTicket: UUID?
+    @State private var showKeyPicker = false
+    @State private var preparingKey = false
+    @State private var keySteps = 0
+    @State private var goalSteps = 0
+    @State private var keyProgress = KeyProgress()
+    @State private var comparison: GuidedComparison?
+    @State private var exercise: CorrectiveExercise?
+    @State private var retest: CorrectiveExercise?
+    private var controlledPractice: Bool { comparison != nil || retest != nil }
+    @State private var mixedSpeed = false
+    @State private var skippedStart = false
+    @State private var practicePass = PracticePass()
+    @State private var feedbackSession: PracticeSession?
+    @State private var rangeRevision = UUID()
+    @State private var songDifficulty: SongDifficulty?
+    @State private var songs: [SongLibrary.Entry] = []
+    @State private var activeSongID: UUID?
+    @State private var headphonesConfirmed = false
+    @AppStorage("pitchlab.inputChannel") private var inputChannel = 0
+    @AppStorage("pitchlab.skillTier") private var skillTier = ""
+    @AppStorage("pitchlab.matchOctaves") private var matchOctaves = false
     @State private var lyricsText = ""
     @State private var isMonitoring = false
     @State private var liveContour: [(time: Double, f0: Double)] = []
-    @State private var currentTime = 0.0
-    @State private var score: ScoreResult?
+    @State private var liveGuidance = LivePitchGuidance()
+    @State private var feedback = PracticeFeedback()
+    @State private var moreHistory = false
+    private var score: ScoreResult? { feedback.score }
+    private var practiceLevel: SkillLevel {
+        SkillLevel(profileTier: skillTier.isEmpty ? profile.pitchPrecision.initialSkillTier : skillTier)
+    }
     @State private var savedSessions: [PracticeSession] = []
     @StateObject private var playback = PracticePlaybackController()
     @State private var practiceMode: PracticeMode = .listen
     @State private var selectedPhraseID = ""
     @State private var practiceSidebarTab: PracticeSidebarTab = .lesson
+    private static let wholeSong = 0
     @State private var phrasesPerPractice = 1
-    @State private var repeatsPhrase = true
+    @State private var repeatsPhrase = false
     @AppStorage("pitchlab.practice.vocalsEnabled") private var vocalsEnabled = true
     @AppStorage("pitchlab.practice.instrumentalEnabled") private var instrumentalEnabled = true
     @State private var metronomeEnabled = false
@@ -296,13 +349,22 @@ struct ContentView: View {
     @State private var profile = UserProfileStore.shared.currentProfile
     @State private var showOnboarding = false
     @State private var showCoach = false
+    @State private var showPerformance = false
     @State private var importError: String?
     @State private var importErrorTitle = "Couldn’t import audio"
     @State private var isAnalyzing = false
     @State private var analysisStage = "prepare"
     @State private var analysisMessage = "Getting your song ready"
     @State private var separationProgress: Double?
-    private let audio = AudioEngineManager()
+    @State private var audio = AudioEngineManager()
+    @State private var captureID = UUID()
+
+    private var guideEnabled: Bool { vocalsEnabled && (practiceMode == .listen || headphonesConfirmed) }
+
+    private func applyTracks() {
+        if playback.isPlaying { practicePass.observeGuide(guideEnabled) }
+        playback.setStemPlayback(vocalsEnabled: guideEnabled, instrumentalEnabled: instrumentalEnabled)
+    }
 
     var body: some View {
         Group {
@@ -323,6 +385,9 @@ struct ContentView: View {
                 SongAnalysisProgressView(stage: analysisStage, message: analysisMessage, separationProgress: separationProgress)
                     .transition(.opacity.combined(with: .scale(scale: 0.97)))
                     .zIndex(10)
+            } else if preparingKey {
+                ProgressView("Preparing practice key on this Mac…")
+                    .padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
             }
         }
         .frame(minWidth: 760, minHeight: 540)
@@ -353,14 +418,45 @@ struct ContentView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .pitchLabImport)) { _ in importSong() }
-        .task { refreshSavedSessions() }
+        .task {
+            refreshSavedSessions()
+            refreshSongs()
+            do {
+                try selectAudioInput(UserDefaults.standard.string(forKey: "pitchlab.audioInputUID"))
+                try selectAudioOutput(UserDefaults.standard.string(forKey: "pitchlab.audioOutputUID"))
+            } catch { importErrorTitle = "Audio settings"; importError = error.localizedDescription }
+        }
+        .onChange(of: selection) { _, workspace in
+            if workspace != .practice {
+                exercise = nil
+                endComparison()
+                showKeyPicker = false
+                playback.pause(); stopPitchCapture(); headphonesConfirmed = false
+            }
+            if workspace == .library || workspace == .home { refreshSongs() }
+            if workspace == .progress { refreshSavedSessions() }
+        }
         .onChange(of: playback.currentTime) { _, time in
-            currentTime = time
             updateMetronome(mediaTime: time)
         }
-        .onChange(of: playback.loopCount) { _, _ in
-            liveContour.removeAll(); score = nil
-            resetMetronomeClock(at: playback.currentMediaTime())
+        .onChange(of: playback.completedPasses) { _, _ in
+            // Snapshot each voiced take before a loop clears its live contour.
+            if practiceMode != .listen {
+                if liveContour.isEmpty {
+                    feedback.markSilent()
+                    feedbackSession = nil
+                    if comparison == nil { keyProgress = KeyProgress() }
+                }
+                else { evaluate(repeating: playback.isPlaying, completed: !skippedStart) }
+            }
+            mixedSpeed = false
+            skippedStart = false
+            practicePass = PracticePass(automaticLoop: playback.isPlaying, guideEnabled: playback.isPlaying && guideEnabled)
+            if playback.isPlaying {
+                liveContour.removeAll(keepingCapacity: true)
+                liveGuidance = LivePitchGuidance()
+                resetMetronomeClock(at: playback.currentMediaTime())
+            }
         }
         .onChange(of: playback.isPlaying) { _, playing in
             if playing {
@@ -372,21 +468,25 @@ struct ContentView: View {
             }
         }
         .onChange(of: practiceMode) { _, mode in
-            guard playback.isPlaying else { return }
-            if mode == .listen {
-                stopPitchCapture()
-            } else if !isMonitoring {
-                _ = startPitchCapture()
-            }
+            endComparison()
+            playback.pause()
+            stopPitchCapture()
+            clearTake()
+            if let selectedPhrase { playback.seek(to: selectedPhrase.start_time) }
+            headphonesConfirmed = false
+            applyTracks()
         }
         .onChange(of: repeatsPhrase) { _, repeats in
             playback.setRepeatsPhrase(repeats)
         }
         .onChange(of: phrasesPerPractice) { _, _ in
-            guard !isPreparingPlayback, playback.isPlaying,
-                  let first = selectedPracticePhrases.first,
+            endComparison()
+            clearTake()
+            guard let first = selectedPracticePhrases.first,
                   let last = selectedPracticePhrases.last else { return }
-            playback.play(range: first.start_time...last.end_time, repeats: repeatsPhrase)
+            if playback.isPlaying {
+                playback.play(range: first.start_time...last.end_time, repeats: repeatsPhrase, from: first.start_time)
+            } else { playback.seek(to: first.start_time) }
         }
         .onChange(of: metronomeEnabled) { _, enabled in
             guard enabled else {
@@ -404,38 +504,36 @@ struct ContentView: View {
                 importError = "Could not start the metronome: \(error.localizedDescription)"
             }
         }
-        .onChange(of: vocalsEnabled) { _, enabled in
-            playback.setStemPlayback(vocalsEnabled: enabled, instrumentalEnabled: instrumentalEnabled)
-        }
-        .onChange(of: instrumentalEnabled) { _, enabled in
-            playback.setStemPlayback(vocalsEnabled: vocalsEnabled, instrumentalEnabled: enabled)
-        }
+        .onChange(of: guideEnabled) { _, _ in applyTracks() }
+        .onChange(of: instrumentalEnabled) { _, _ in applyTracks() }
+        .onChange(of: practiceLevel) { _, _ in endComparison() }
+        .onChange(of: matchOctaves) { _, _ in endComparison() }
         .onChange(of: lyricsText) { _, text in
             guard let hash = analysis?.file_hash else { return }
             UserDefaults.standard.set(text, forKey: "lyrics.\(hash)")
-        }
-        .onChange(of: selectedPhraseID) { _, id in
-            guard !isScrubbing, let phrase = analysis?.phrases.first(where: { $0.id == id }) else { return }
-            liveContour.removeAll(); score = nil
-            if isPreparingPlayback {
-                // The pending load will read the current selection when it is
-                // ready; keep its media clock aimed at the newly selected phrase.
-                playback.seek(to: phrase.start_time)
-            } else if playback.isPlaying,
-                      let first = selectedPracticePhrases.first,
-                      let last = selectedPracticePhrases.last {
-                // AVPlayer updates its loop range in-place and seeks to the new
-                // phrase when the current position is outside it.
-                playback.play(range: first.start_time...last.end_time, repeats: repeatsPhrase)
-            } else {
-                playback.seek(to: phrase.start_time)
-            }
         }
         .sheet(isPresented: $showOnboarding) {
             OnboardingWizardView().onDisappear { profile = UserProfileStore.shared.currentProfile }
         }
         .sheet(isPresented: $showCoach) {
             TechniqueCoachView(report: nil) { showCoach = false }
+        }
+        .sheet(item: $exercise) { plan in
+            ExerciseSheet(exercise: plan, retest: prepareRetest)
+        }
+        .sheet(isPresented: $showPerformance, onDismiss: {
+            refreshSavedSessions()
+            rangeRevision = UUID()
+        }) {
+            if let analysis, let activeSongID {
+                PerformanceSheet(song: analysis, songID: activeSongID, steps: keySteps, level: practiceLevel) { phrase in
+                    practiceMode = .match
+                    practiceSidebarTab = .lesson
+                    repeatsPhrase = false
+                    phrasesPerPractice = 1
+                    selectPhrase(phrase.id)
+                }
+            }
         }
         .alert(importErrorTitle, isPresented: Binding(get: { importError != nil }, set: { if !$0 { importError = nil } })) {
             Button("OK", role: .cancel) { importError = nil }
@@ -455,8 +553,12 @@ struct ContentView: View {
                             .font(.system(size: 15, weight: .semibold))
                             .frame(maxWidth: .infinity, minHeight: 68, alignment: .leading)
                     }.buttonStyle(.borderedProminent).controlSize(.large).tint(PitchLabDesign.accent)
-                    Button { selection = analysis == nil ? .library : .practice } label: {
-                        Label(analysis == nil ? "Explore your library" : "Continue practicing", systemImage: "waveform")
+                    Button {
+                        if analysis != nil { selection = .practice }
+                        else if let recent = songs.first { openSong(recent.id) }
+                        else { selection = .library }
+                    } label: {
+                        Label(songs.isEmpty && analysis == nil ? "Explore your library" : "Continue practicing", systemImage: "waveform")
                             .font(.system(size: 15, weight: .semibold))
                             .frame(maxWidth: .infinity, minHeight: 68, alignment: .leading)
                     }.buttonStyle(.bordered).controlSize(.large).tint(PitchLabDesign.secondaryAction)
@@ -476,8 +578,13 @@ struct ContentView: View {
                                 .buttonStyle(.borderedProminent).tint(PitchLabDesign.accent)
                         }.padding(18).background(.quaternary, in: RoundedRectangle(cornerRadius: 14))
                     }
+                } else if let recent = songs.first {
+                    Label("\(recent.title) · Resume phrase \(recent.lastPhrase ?? 1) of \(recent.phrases)", systemImage: "bookmark")
                 } else {
                     emptyPanel(symbol: "music.note.list", title: "Your practice starts with a song", detail: "Import an audio track to see its vocal melody and practice against the original pitch.")
+                }
+                if let last = savedSessions.first {
+                    Button("Practice history · \(last.songName) · \(last.phraseName) · \(Int(last.result.overallScore))%") { selection = .progress }
                 }
                 HStack(alignment: .top, spacing: 16) {
                     infoCard("Your voice", detail: profile.isCalibrated ? "\(profile.range.voiceClassification.rawValue) · \(profile.range.lowestNote.noteName)–\(profile.range.highestNote.noteName)" : "Calibrate your range for a more personal practice experience.", symbol: "person.crop.circle") {
@@ -492,17 +599,18 @@ struct ContentView: View {
     private var libraryView: some View {
         VStack(alignment: .leading, spacing: 20) {
             pageHeading("Songs", subtitle: "Your imported practice tracks")
-            if let analysis {
-                HStack(spacing: 14) {
-                    Image(systemName: "waveform").font(.title2).foregroundStyle(.tint).frame(width: 48, height: 48).background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(URL(fileURLWithPath: analysis.audio_path).deletingPathExtension().lastPathComponent).font(.headline)
-                        Text("\(analysis.notes.count) notes · \(timeLabel(analysis.duration)) · \(analysis.phrase_count) phrases").font(.subheadline).foregroundStyle(.secondary)
+            if !songs.isEmpty {
+                List(songs) { song in
+                    HStack(spacing: 14) {
+                        Image(systemName: "waveform").foregroundStyle(.tint)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(song.title).font(.headline)
+                            Text("\(song.notes) notes · \(timeLabel(song.duration)) · \(song.phrases) phrases").foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Resume phrase \(song.lastPhrase ?? 1)") { openSong(song.id) }.disabled(isAnalyzing || isPreparingPlayback)
                     }
-                    Spacer()
-                    Button("Practice") { selection = .practice }.buttonStyle(.borderedProminent).tint(PitchLabDesign.successAction)
-                }.padding(16).background(.background, in: RoundedRectangle(cornerRadius: 14)).overlay(RoundedRectangle(cornerRadius: 14).stroke(.quaternary))
-                Spacer()
+                }
             } else {
                 Spacer()
                 emptyPanel(symbol: "music.note", title: "No songs yet", detail: "Import a song to analyze its vocal pitch and make it available here.")
@@ -519,51 +627,57 @@ struct ContentView: View {
                 practiceHeader(analysis)
                 Divider()
                 HStack(spacing: 12) {
-                    Picker("Phrase", selection: $selectedPhraseID) {
+                    phraseStep(-1, in: analysis)
+                    Picker("Phrase", selection: Binding(get: { selectedPhraseID }, set: { selectPhrase($0) })) {
                         ForEach(Array(analysis.phrases.enumerated()), id: \.element.id) { index, phrase in
                             Text("Phrase \(index + 1) · \(timeLabel(phrase.start_time)) · \(phrase.note_count) notes").tag(phrase.id)
                         }
                     }
-                    .frame(maxWidth: 300)
-                    Picker("Phrases at a time", selection: $phrasesPerPractice) {
+                    .labelsHidden().frame(maxWidth: 260)
+                    phraseStep(1, in: analysis)
+                    Picker("Phrases at a time", selection: Binding(get: { phrasesPerPractice }, set: { count in
+                        phrasesPerPractice = count
+                        if count == Self.wholeSong, let first = analysis.phrases.first { selectPhrase(first.id) }
+                    })) {
                         ForEach([1, 2, 4], id: \.self) { count in Text("\(count) phrase\(count == 1 ? "" : "s")").tag(count) }
+                        Text("Full song").tag(Self.wholeSong)
                     }
-                    .frame(width: 128)
+                    .labelsHidden().frame(width: 105)
                     .help("Choose how many consecutive phrases to practice in one take")
                     Picker("Mode", selection: $practiceMode) {
                         ForEach(PracticeMode.allCases) { mode in Text(mode.rawValue).tag(mode) }
                     }
-                    .pickerStyle(.segmented).frame(maxWidth: 370)
+                    .labelsHidden().pickerStyle(.segmented).frame(maxWidth: 320).disabled(analysis.notes.isEmpty)
                     Toggle("Repeat phrase", isOn: $repeatsPhrase).toggleStyle(.switch).controlSize(.small)
+                }
+                .disabled(controlledPractice)
+                .padding(.horizontal, 18).padding(.vertical, 10)
+                HStack(spacing: 14) {
+                    Toggle(isOn: Binding(get: { guideEnabled }, set: { vocalsEnabled = $0 })) { Label("Vocals", systemImage: "person.wave.2") }
+                        .toggleStyle(.switch).controlSize(.small)
+                        .disabled(controlledPractice || (practiceMode != .listen && !headphonesConfirmed))
+                    Toggle(isOn: $instrumentalEnabled) { Label("Instrumental", systemImage: "waveform") }
+                        .toggleStyle(.switch).controlSize(.small)
+                        .disabled(controlledPractice || analysis.separation_mode == "isolated_vocal")
                     Toggle("Metronome", isOn: $metronomeEnabled)
                         .toggleStyle(.switch).controlSize(.small)
-                        .disabled(metronomeBPM(analysis) == nil)
+                        .disabled(controlledPractice || metronomeBPM(analysis) == nil)
                         .help(metronomeBPM(analysis).map { "Click with the song at \(Int($0.rounded())) BPM." } ?? "Tempo is unavailable for this song.")
                     Spacer(minLength: 4)
                     Menu {
                         ForEach([0.65, 0.8, 0.9, 1.0], id: \.self) { rate in
-                            Button("\(Int(rate * 100))% speed") { playback.setRate(rate) }
+                            Button("\(Int(rate * 100))% speed") {
+                                if rate != playback.rate && practiceMode != .listen && (playback.isPlaying || !liveContour.isEmpty) {
+                                    mixedSpeed = true
+                                }
+                                playback.setRate(rate)
+                            }
                         }
                     } label: { Label("\(Int(playback.rate * 100))%", systemImage: "speedometer") }
                     .menuStyle(.borderlessButton)
+                    .disabled(controlledPractice)
                     Button("Export MIDI…", systemImage: "square.and.arrow.up") { exportVocalMIDI(analysis) }
                         .buttonStyle(.bordered)
-                }
-                .padding(.horizontal, 18).padding(.vertical, 10)
-                HStack(spacing: 18) {
-                    Label("Playback tracks", systemImage: "slider.horizontal.3")
-                        .font(PitchLabDesign.TypeStyle.caption.weight(.medium)).foregroundStyle(.secondary)
-                    Toggle(isOn: Binding(get: { vocalsEnabled }, set: { enabled in
-                        vocalsEnabled = enabled
-                        playback.setStemPlayback(vocalsEnabled: enabled, instrumentalEnabled: instrumentalEnabled)
-                    })) { Label("Vocals", systemImage: "person.wave.2") }
-                        .toggleStyle(.switch).controlSize(.small)
-                    Toggle(isOn: Binding(get: { instrumentalEnabled }, set: { enabled in
-                        instrumentalEnabled = enabled
-                        playback.setStemPlayback(vocalsEnabled: vocalsEnabled, instrumentalEnabled: enabled)
-                    })) { Label("Instrumental", systemImage: "waveform") }
-                        .toggleStyle(.switch).controlSize(.small)
-                    Spacer()
                 }
                 .padding(.horizontal, 20).padding(.bottom, 7)
                 HStack(spacing: 12) {
@@ -574,16 +688,20 @@ struct ContentView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(practiceMode == .singAlong ? PitchLabDesign.successAction : PitchLabDesign.accent)
                     .disabled(isPreparingPlayback)
+                    if retest != nil {
+                        Button("Song retest") { practiceSidebarTab = .lesson }
+                    } else if let comparison {
+                        Button(comparison.step.title) { practiceSidebarTab = .lesson }
+                            .help("Show the current comparison step in Lesson")
+                    }
                     Button {
                         playback.seek(to: selectedPhrase?.start_time ?? 0)
-                        liveContour.removeAll(); score = nil
+                        clearTake()
                     } label: { Image(systemName: "backward.end.fill") }
                         .buttonStyle(.bordered).help("Restart phrase")
-                    Slider(value: playbackTimeBinding(analysis), in: 0...max(analysis.duration, 0.1)) { editing in
+                    Slider(value: Binding(get: { playback.currentTime }, set: { seekInSong($0) }), in: 0...max(analysis.duration, 0.1)) { editing in
                         isScrubbing = editing
-                        if !editing, let phrase = analysis.phrases.first(where: { playback.currentTime >= $0.start_time && playback.currentTime <= $0.end_time }) {
-                            selectedPhraseID = phrase.id
-                        }
+                        if !editing { seekInSong(playback.currentTime) }
                     }
                         .accessibilityLabel("Song position")
                     Text("\(timeLabel(playback.currentTime)) / \(timeLabel(analysis.duration))")
@@ -594,21 +712,15 @@ struct ContentView: View {
                     Image(systemName: modeSymbol).foregroundStyle(modeColor)
                     Text(modeDescription).font(PitchLabDesign.TypeStyle.detail).foregroundStyle(.secondary)
                     Spacer()
-                    if isMonitoring {
-                        if let point = liveContour.last {
-                            Label("Mic · \(liveNoteName(point.f0)) · \(Int(point.f0.rounded())) Hz", systemImage: "mic.fill")
-                                .font(PitchLabDesign.TypeStyle.caption.weight(.medium)).foregroundStyle(PitchLabDesign.successAction)
-                        } else {
-                            Label("Mic active · waiting for voice", systemImage: "mic")
-                                .font(PitchLabDesign.TypeStyle.caption).foregroundStyle(PitchLabDesign.warmAction)
-                        }
-                    }
+                    if isMonitoring { microphoneCue }
                 }
                 .padding(.horizontal, 20).padding(.bottom, 9)
                 if practiceMode != .listen {
                     HStack(spacing: 8) {
                         Image(systemName: "headphones").foregroundStyle(PitchLabDesign.warmAction)
-                        Text("Wear headphones to keep song playback out of your microphone and improve pitch tracking.")
+                        Toggle("I'm using headphones — allow guide vocals", isOn: $headphonesConfirmed)
+                        .disabled(controlledPractice)
+                        Text(headphonesConfirmed ? "Keep playback out of the microphone." : "Guide muted to prevent scoring the recording.")
                             .font(PitchLabDesign.TypeStyle.caption).foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -621,49 +733,44 @@ struct ContentView: View {
                         notes: selectedPracticePhrases.flatMap(\.notes),
                         pitchContour: analysis.pitch_contour,
                         techniqueMarkers: analysis.technique_markers ?? [],
-                        liveUserContour: liveContour,
+                        liveUserContour: visibleLiveContour,
                         currentTime: playback.currentTime,
-                        visibleDuration: phraseViewportDuration,
-                        viewportStart: selectedPracticePhrases.first?.start_time,
-                        onSeek: { playback.seek(to: $0) }
+                        visibleDuration: rollingViewport ? 12 : phraseViewportDuration,
+                        viewportStart: rollingViewport ? nil : selectedPracticePhrases.first?.start_time,
+                        onSeek: seekInSong
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     Divider()
                     VStack(spacing: 0) {
                         Picker("Practice panel", selection: $practiceSidebarTab) {
                             ForEach(PracticeSidebarTab.allCases) { tab in
-                                Label(tab.rawValue, systemImage: tab == .lesson ? "graduationcap" : "text.book.closed").tag(tab)
+                                Text(tab.rawValue).tag(tab)
                             }
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
                         .padding(10)
                         Divider()
-                        if practiceSidebarTab == .lesson, let phrase = selectedPhrase {
-                            PhraseTeacherCard(
-                                phrase: phrase,
-                                phraseNumber: (analysis.phrases.firstIndex(where: { $0.id == phrase.id }) ?? 0) + 1,
-                                markers: (analysis.technique_markers ?? []).filter { $0.start_time < phrase.end_time && $0.end_time >= phrase.start_time }.prefix(4).map { $0 },
-                                bpm: metronomeBPM(analysis),
-                                onSeek: { playback.seek(to: $0) },
-                                onGenerate: { try await generatePhraseLesson(phrase: phrase, analysis: analysis) }
-                            )
-                            .id(phrase.id)
-                            .padding(10)
-                            Spacer(minLength: 0)
+                        if practiceSidebarTab == .mastery {
+                            masteryPanel(analysis)
+                        } else if practiceSidebarTab == .today && !controlledPractice {
+                            dailyPanel(analysis)
+                        } else if practiceSidebarTab != .lyrics, let phrase = selectedPhrase {
+                            lessonPanel(analysis, phrase: phrase)
                         } else if practiceSidebarTab == .lyrics {
                             LyricsAndNotesPanel(
-                                songTitle: URL(fileURLWithPath: analysis.audio_path).deletingPathExtension().lastPathComponent,
-                                artist: "",
                                 notes: analysis.notes,
                                 techniqueMarkers: analysis.technique_markers ?? [],
                                 songDuration: analysis.duration,
                                 currentTime: playback.currentTime,
-                                lyricsText: $lyricsText,
-                                onSeek: { playback.seek(to: $0) },
-                                onTranscribeLocally: { try await transcribeLyricsLocally(analysis) },
-                                onSyncSuppliedLyrics: { text in try await transcribeLyricsLocally(analysis, suppliedLyrics: text) }
+                                lyricsText: Binding(get: { lyricsText }, set: { value in
+                                    if self.analysis?.file_hash == analysis.file_hash { lyricsText = value }
+                                }),
+                                onSeek: seekInSong,
+                                onTranscribeLocally: { try await transcribeLyricsLocally(originalSong ?? analysis) },
+                                onSyncSuppliedLyrics: { text in try await transcribeLyricsLocally(originalSong ?? analysis, suppliedLyrics: text) }
                             )
+                            .id(analysis.file_hash)
                         }
                     }
                     .frame(minWidth: 320, idealWidth: 380, maxWidth: 420, maxHeight: .infinity)
@@ -682,6 +789,17 @@ struct ContentView: View {
         }
     }
 
+    private func phraseStep(_ step: Int, in song: SongAnalysis) -> some View {
+        let index = (song.phrases.firstIndex { $0.id == selectedPhraseID } ?? 0) + step
+        let title = step < 0 ? "Previous phrase" : "Next phrase"
+        return Button(title, systemImage: step < 0 ? "chevron.left" : "chevron.right") {
+            guard song.phrases.indices.contains(index) else { return }
+            selectPhrase(song.phrases[index].id)
+        }
+        .labelStyle(.iconOnly).help(title)
+        .disabled(!song.phrases.indices.contains(index) || isPreparingPlayback)
+    }
+
     private var selectedPhrase: PracticePhrase? {
         guard let analysis else { return nil }
         return analysis.phrases.first(where: { $0.id == selectedPhraseID }) ?? analysis.phrases.first
@@ -690,7 +808,18 @@ struct ContentView: View {
     private var selectedPracticePhrases: [PracticePhrase] {
         guard let analysis,
               let index = analysis.phrases.firstIndex(where: { $0.id == selectedPhraseID }) ?? analysis.phrases.indices.first else { return [] }
+        if phrasesPerPractice == Self.wholeSong { return analysis.phrases }
         return Array(analysis.phrases[index..<min(analysis.phrases.count, index + phrasesPerPractice)])
+    }
+
+    private var rollingViewport: Bool { phrasesPerPractice == Self.wholeSong && phraseViewportDuration > 12 }
+
+    // Keep the complete take for scoring, but don't redraw minutes of prior singing every frame.
+    private var visibleLiveContour: [(time: Double, f0: Double)] {
+        guard rollingViewport else { return liveContour }
+        let cutoff = playback.currentTime - 12
+        guard let prior = liveContour.lastIndex(where: { $0.time < cutoff }) else { return liveContour }
+        return Array(liveContour[(prior + 1)...])
     }
 
     private var phraseViewportDuration: Double {
@@ -711,10 +840,37 @@ struct ContentView: View {
     }
 
     private var modeDescription: String {
-        switch practiceMode {
-        case .listen: "Listen to the selected tracks and follow the target notes."
-        case .match: "Sing with your selected reference tracks; your microphone pitch appears on the timeline."
-        case .singAlong: "Sing with your selected tracks while your live pitch follows the timeline."
+        if analysis?.notes.isEmpty == true { return "No vocal notes found. Listen only; scoring is unavailable." }
+        if practiceMode != .listen && !guideEnabled && (!instrumentalEnabled || analysis?.separation_mode == "isolated_vocal") {
+            return "No backing audio. Follow the playhead or use headphones and enable Vocals."
+        }
+        return switch practiceMode {
+        case .listen: "Follow the highlighted notes. Hum the melody before trying the words."
+        case .match: "Use the live pitch cues. Try 80% speed for difficult changes."
+        case .singAlong: "Sing through the phrase. Review your pitch and timing at the end."
+        }
+    }
+
+    @ViewBuilder private var microphoneCue: some View {
+        let state = playback.isAdvancing ? liveGuidance.state(at: ProcessInfo.processInfo.systemUptime) : .waiting
+        switch state {
+        case .waiting:
+            Label("Mic active · waiting for voice", systemImage: "mic")
+                .font(PitchLabDesign.TypeStyle.caption).foregroundStyle(.secondary)
+        case .listening:
+            Label("Listening…", systemImage: "waveform")
+        case .rest:
+            if practiceMode == .match {
+                Label("Rest", systemImage: "music.quarternote.3")
+            } else if let point = liveContour.last {
+                Label("Mic · \(liveNoteName(point.f0))", systemImage: "mic.fill")
+            }
+        case .cue(let cue):
+            let hint = cue.direction == .inTune ? "In tune" : cue.direction == .higher ? "Sing higher" : "Sing lower"
+            let symbol = cue.direction == .inTune ? "checkmark.circle" : cue.direction == .higher ? "arrow.up" : "arrow.down"
+            Label("\(cue.noteName) · \(hint) · \(Int(abs(cue.cents).rounded()))¢", systemImage: symbol)
+                .font(PitchLabDesign.TypeStyle.detail.weight(.semibold)).monospacedDigit()
+                .foregroundStyle(cue.direction == .inTune ? PitchLabDesign.successAction : PitchLabDesign.warmAction)
         }
     }
 
@@ -725,22 +881,313 @@ struct ContentView: View {
         return "\(names[(midi % 12 + 12) % 12])\(midi / 12 - 1)"
     }
 
+    private var dailyBusy: Bool {
+        playback.isPlaying || isMonitoring || isPreparingPlayback || feedback.isScoring || isAnalyzing
+            || exercise != nil || showKeyPicker || isScrubbing
+    }
+
+    private func masteryPanel(_ song: SongAnalysis) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                if controlledPractice {
+                    Text("Finish or end your comparison or retest in Lesson first.")
+                } else if matchOctaves {
+                    Text("Turn off other-octave matching in Settings to track exact pitches.")
+                } else if practiceMode == .listen {
+                    Text("Mastery uses complete Match or Sing Along takes. Switching modes won't start the microphone.")
+                    Button("Show Match progress") { practiceMode = .match }.disabled(dailyBusy)
+                } else if let activeSongID {
+                    let unfinished = score == nil && !liveContour.isEmpty
+                    if unfinished && !dailyBusy { Text("Finish or restart this take before choosing another target.") }
+                    SongMasteryView(song: song, songID: activeSongID, steps: keySteps, rate: playback.rate,
+                                    mode: practiceMode.rawValue, level: practiceLevel, revision: rangeRevision,
+                                    selected: selectedPhraseID, count: selectedPracticePhrases.count,
+                                    guideEnabled: guideEnabled, prepare: prepareMastery)
+                        .disabled(dailyBusy || unfinished)
+                } else { Text("Open a saved song to track mastery.") }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(12)
+        }
+    }
+
+    private func prepareMastery(_ target: SongMastery.Selection) {
+        guard !dailyBusy, !controlledPractice, !matchOctaves, practiceMode != .listen,
+              score != nil || liveContour.isEmpty, let phrases = analysis?.phrases,
+              phrases.indices.contains(target.start), target.count > 0,
+              target.count <= phrases.count - target.start else { return }
+        repeatsPhrase = false
+        // Close the headphone gate without changing the saved track preferences.
+        if target.muteGuide { headphonesConfirmed = false }
+        phrasesPerPractice = target.count == phrases.count && target.count > 1 ? Self.wholeSong : target.count
+        selectPhrase(phrases[target.start].id)
+    }
+
+    private func dailyPanel(_ song: SongAnalysis) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                if matchOctaves {
+                    Text("Turn off other-octave matching in Settings to compare exact pitches in Today.")
+                } else if score == nil && !liveContour.isEmpty && !dailyBusy {
+                    Text("Finish or restart the current take before starting today's plan.")
+                } else if practiceMode == .listen || repeatsPhrase || phrasesPerPractice != 1 {
+                    Text("Practice one phrase at a time with Repeat off. Today uses saved takes in your current key.")
+                    Button("Set up single-phrase practice") {
+                        if practiceMode == .listen { practiceMode = .match }
+                        repeatsPhrase = false
+                        phrasesPerPractice = 1
+                    }.disabled(dailyBusy)
+                    Text("This doesn't start the microphone.").font(.caption)
+                } else if let activeSongID {
+                    DailyPracticeView(song: song, songID: activeSongID, steps: keySteps,
+                                      mode: practiceMode.rawValue, level: practiceLevel, revision: rangeRevision,
+                                      preview: { playback.previewNote($0, vocalURL: URL(fileURLWithPath: song.vocal_stem)) },
+                                      practice: startDailyActivity,
+                                      rateComfort: { rateComfort($0, session: $1) })
+                        .disabled(dailyBusy)
+                } else {
+                    Text("Open a saved song to start today's plan.")
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+        }
+    }
+
+    private func startDailyActivity(_ session: DailyPracticePlan.Session, drill: CorrectiveExercise?) {
+        guard !dailyBusy, !controlledPractice, !matchOctaves, !repeatsPhrase, phrasesPerPractice == 1,
+              practiceMode != .listen, score != nil || liveContour.isEmpty,
+              analysis?.phrases.contains(where: { $0.id == session.phrase.id }) == true else { return }
+        selectPhrase(session.phrase.id)
+        playback.setRate(session.rate)
+        if let drill {
+            guard drill.context == keyContext else { return }
+            exercise = drill
+        } else {
+            playSelectedPractice()
+        }
+    }
+
+    private func lessonPanel(_ analysis: SongAnalysis, phrase: PracticePhrase) -> some View {
+        ScrollView {
+            VStack(spacing: 10) {
+                let busy = playback.isPlaying || isMonitoring || isPreparingPlayback || feedback.isScoring || isAnalyzing
+                let result = feedbackSession?.result ?? score
+                if let retest {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Song retest · \(retest.label)").bold()
+                        Text("Sing the same words from the beginning. Finish the selection to compare this note.")
+                        Button("Retest phrase", action: playSelectedPractice).disabled(busy)
+                        Button("Cancel retest") { self.retest = nil }.disabled(busy)
+                    }.font(.caption).padding(10)
+                } else {
+                    if let review = result?.exerciseReview { ExerciseReviewView(review: review).padding(10) }
+                    if !busy, !repeatsPhrase, !matchOctaves, practiceMode != .listen,
+                       let context = keyContext, context.rate != nil,
+                       (score != nil && result?.keyContext == context) ||
+                        (result == nil && comparison == nil && liveContour.isEmpty && !skippedStart) {
+                        LessonExerciseCard(fileHash: analysis.file_hash, context: context,
+                                           notes: selectedPracticePhrases.flatMap(\.notes), revision: rangeRevision,
+                                           score: result, baselineID: feedbackSession?.id, sing: playSelectedPractice) { plan in
+                            playback.stopNotePreview()
+                            exercise = plan
+                        }
+                    }
+                    ComparisonCard(comparison: comparison, setupHint: comparisonHint,
+                                   result: result, busy: busy,
+                                   start: startComparison, advance: advanceComparison, end: endComparison)
+                }
+                PracticeGuideView(difficulty: songDifficulty, phrases: selectedPracticePhrases,
+                                  rate: playback.rate, score: score ?? feedback.previousPass,
+                                  canPreview: !playback.isPlaying && !isPreparingPlayback && !isMonitoring) { note in
+                    playback.previewNote(note, vocalURL: URL(fileURLWithPath: analysis.vocal_stem))
+                }
+                PhraseTeacherCard(
+                    phrase: phrase,
+                    phraseNumber: (analysis.phrases.firstIndex(where: { $0.id == phrase.id }) ?? 0) + 1,
+                    markers: (analysis.technique_markers ?? []).filter { $0.start_time < phrase.end_time && $0.end_time >= phrase.start_time }.prefix(4).map { $0 },
+                    bpm: metronomeBPM(analysis),
+                    onSeek: seekInSong,
+                    onGenerate: { try await generatePhraseLesson(phrase: phrase, analysis: analysis) }
+                )
+            }
+            .padding(10)
+        }
+        .id(analysis.vocal_stem + phrase.id)
+    }
+
+    private func prepareRetest(_ plan: CorrectiveExercise) {
+        guard plan.complete, plan.context == keyContext, plan.groupID == comparison?.id,
+              let first = selectedPracticePhrases.first else { return }
+        clearTake()
+        playback.seek(to: first.start_time)
+        retest = plan
+    }
+
+    private var comparisonHint: String? {
+        if comparison != nil { return nil }
+        if practiceMode == .listen { return "Choose Match or Sing Along to start." }
+        if repeatsPhrase || matchOctaves { return "Turn off Repeat phrase and other-octave matching first." }
+        if mixedSpeed { return "Restart the phrase to begin at one speed." }
+        if score == nil && !liveContour.isEmpty { return "Finish or restart your current take first." }
+        guard activeSongID != nil, selectedPracticePhrases.contains(where: { phrase in
+            phrase.notes.contains { $0.duration >= 0.2 && $0.average_confidence >= 0.6 }
+        }) else { return "Choose a selection with a reliable note at least 0.2 seconds long." }
+        return nil
+    }
+
+    private func startComparison() {
+        guard comparison == nil, comparisonHint == nil, let context = keyContext,
+              let drill = GuidedComparison(context: context, notes: selectedPracticePhrases.flatMap(\.notes)) else { return }
+        comparison = drill
+        prepareStep(drill)
+    }
+
+    private func advanceComparison() {
+        guard var drill = comparison, let result = feedbackSession?.result ?? score,
+              drill.advance(using: result) else { return }
+        comparison = drill
+        prepareStep(drill)
+    }
+
+    private func prepareStep(_ drill: GuidedComparison) {
+        clearTake()
+        playback.setRate(drill.step.rate)
+        if let first = selectedPracticePhrases.first { playback.seek(to: first.start_time) }
+    }
+
+    private func endComparison() {
+        retest = nil
+        guard let drill = comparison else { return }
+        comparison = nil
+        playback.pause()
+        stopPitchCapture()
+        clearTake()
+        playback.setRate(drill.originalRate)
+        if let first = selectedPracticePhrases.first { playback.seek(to: first.start_time) }
+    }
+
+    private var keyContext: PracticeKeyContext? {
+        guard let activeSongID else { return nil }
+        return PracticeKeyContext(songID: activeSongID, phrases: selectedPracticePhrases.map(\.id), steps: keySteps,
+                                  rate: mixedSpeed ? nil : playback.rate, tolerance: practiceLevel,
+                                  mode: practiceMode.rawValue, matchOctaves: matchOctaves)
+    }
+
+    private func keyControl(_ song: SongAnalysis) -> some View {
+        let context = keyContext
+        let next = keyProgress.next(for: context, goal: goalSteps)
+        let offset = keySteps == 0 ? "" : String(format: " (%+d)", keySteps)
+        let title = (song.estimated_key ?? "Key") + offset
+        return Button {
+            playback.stopNotePreview()
+            showKeyPicker = true
+        } label: {
+            Label(next == nil ? title : "\(title) · Comfortable?", systemImage: "music.note")
+        }
+        .buttonStyle(.bordered)
+        .help("Choose the practice key and goal between takes")
+        .disabled(controlledPractice || song.notes.isEmpty || playback.isPlaying || isMonitoring || feedback.isScoring || isPreparingPlayback || isAnalyzing)
+        .popover(isPresented: $showKeyPicker) {
+            if let originalSong {
+                VStack(alignment: .leading, spacing: 0) {
+                    RangeProgressView(rate: playback.rate, level: practiceLevel, revision: rangeRevision,
+                                      targets: Set(selectedPracticePhrases.flatMap(\.notes).map(\.midi_note)))
+                        .frame(maxWidth: 380).padding(.horizontal, 18)
+                    PracticeKeyPicker(original: originalSong, profile: profile, current: keySteps, goal: goalSteps,
+                                      streak: keyProgress.count(for: context), next: next, matchOctaves: matchOctaves,
+                                      busy: isPreparingPlayback, preview: previewKey, stopPreview: stopKeyPreview,
+                                      apply: applyKey, stay: { keyProgress = KeyProgress(); showKeyPicker = false })
+                }
+            }
+        }
+    }
+
+    private func stopKeyPreview() {
+        previewTicket = nil
+        playback.stopNotePreview()
+        keyPreview = nil
+    }
+
+    private func previewKey(_ steps: Int) {
+        guard let originalSong, let phrase = selectedPhrase, !isPreparingPlayback, !playback.isPlaying,
+              !isMonitoring, phrase.end_time > phrase.start_time else { return }
+        stopKeyPreview()
+        let range = phrase.start_time...phrase.end_time
+        if steps == 0 || steps == keySteps {
+            let path = steps == 0 ? originalSong.vocal_stem : (analysis ?? originalSong).vocal_stem
+            playback.previewVocal(URL(fileURLWithPath: path), range: range)
+            return
+        }
+        let ticket = UUID()
+        previewTicket = ticket
+        isPreparingPlayback = true
+        Task { @MainActor in
+            defer { isPreparingPlayback = false }
+            do {
+                let preview = try await PracticeKeyRender.preview(original: originalSong, steps: steps, range: range)
+                guard previewTicket == ticket, showKeyPicker, selection == .practice, selectedPhraseID == phrase.id else { return }
+                keyPreview = preview
+                playback.previewVocal(preview.voice, range: 0...(phrase.end_time - phrase.start_time))
+            } catch {
+                guard previewTicket == ticket else { return }
+                showKeyPicker = false
+                importErrorTitle = "Could not preview key"
+                importError = error.localizedDescription
+            }
+        }
+    }
+
+    private func applyKey(_ steps: Int, goal: Int) {
+        guard let originalSong, let activeSongID, !isPreparingPlayback, !playback.isPlaying, !isMonitoring,
+              PracticeKey.offsets.contains(steps), PracticeKey.offsets.contains(goal) else { return }
+        showKeyPicker = false
+        stopKeyPreview()
+        isPreparingPlayback = true
+        preparingKey = steps != 0 && steps != keySteps
+        Task { @MainActor in
+            defer { isPreparingPlayback = false; preparingKey = false }
+            do {
+                if steps != keySteps {
+                    let (song, files) = try await PracticeKeyRender.prepare(original: originalSong, steps: steps)
+                    guard self.activeSongID == activeSongID else { return }
+                    // Publish the new audio and targets together, only after a successful render.
+                    clearTake()
+                    playback.load(url: URL(fileURLWithPath: song.original_mix_path ?? song.vocal_stem))
+                    playback.seek(to: selectedPhrase?.start_time ?? 0)
+                    keyRender = files
+                    analysis = song
+                    songDifficulty = SongDifficulty(notes: song.notes)
+                    keySteps = steps
+                    keyProgress = KeyProgress()
+                }
+                goalSteps = goal
+                UserDefaults.standard.set([steps, goal], forKey: "pitchlab.keys.\(activeSongID.uuidString)")
+            } catch {
+                importErrorTitle = "Practice key unchanged"
+                importError = error.localizedDescription
+            }
+        }
+    }
+
     private func practiceHeader(_ analysis: SongAnalysis) -> some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(URL(fileURLWithPath: analysis.audio_path).deletingPathExtension().lastPathComponent)
                     .font(PitchLabDesign.TypeStyle.section).lineLimit(1)
-                Text("\(analysis.phrases.count) phrases · \(analysis.notes.count) detected notes · \(timeLabel(analysis.duration))")
+                Text("\(analysis.phrases.count) phrases · \(analysis.notes.count) notes · \(timeLabel(analysis.duration))\(songDifficulty.map { " · \($0.level.rawValue) (est.)" } ?? "")")
                     .font(PitchLabDesign.TypeStyle.caption).foregroundStyle(.secondary)
             }
-            Label(analysis.estimated_key.map { "\($0) scale" } ?? "Scale unavailable", systemImage: "music.note")
-                .font(PitchLabDesign.TypeStyle.detail.weight(.medium)).padding(.horizontal, 10).padding(.vertical, 6)
-                .background(.quaternary.opacity(0.55), in: Capsule())
+            keyControl(analysis)
             Label(tempoLabel(analysis), systemImage: "metronome")
                 .font(PitchLabDesign.TypeStyle.detail.weight(.medium)).padding(.horizontal, 10).padding(.vertical, 6)
                 .background(.quaternary.opacity(0.55), in: Capsule())
                 .help("Tempo detection can report half-time or double-time. Lower and higher pulse estimates are shown.")
             Spacer()
+            Button("Performance…", systemImage: "record.circle") {
+                stopKeyPreview()
+                showPerformance = true
+            }
+            .disabled(dailyBusy || controlledPractice || preparingKey || activeSongID == nil || analysis.phrases.isEmpty
+                      || (score == nil && !liveContour.isEmpty))
+            .help("Record or review a full song between takes. Ordinary practice never records audio.")
             if isMonitoring {
                 Label("Pitch tracking", systemImage: "waveform")
                     .font(PitchLabDesign.TypeStyle.detail.weight(.medium)).foregroundStyle(PitchLabDesign.successAction)
@@ -750,32 +1197,56 @@ struct ContentView: View {
     }
 
     private var practiceFeedbackFooter: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let displayed = score ?? feedback.previousPass
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 14) {
-                if let score {
+                if let score = displayed {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Pitch \(Int(score.pitchAccuracy))%  ·  Onset \(Int(score.timingAccuracy))%  ·  Coverage \(Int(score.durationAccuracy))%")
+                        Text("\(feedback.previousPass == nil ? "Overall" : "Last repeat") \(Int(score.overallScore))%  ·  Pitch \(Int(score.pitchAccuracy))%  ·  Timing \(Int(score.timingAccuracy))%  ·  Coverage \(Int(score.durationAccuracy))%")
                             .font(PitchLabDesign.TypeStyle.detail.weight(.semibold))
                         Text(score.feedback).font(PitchLabDesign.TypeStyle.caption).foregroundStyle(.secondary)
                     }
+                } else if feedback.missedVoice && liveContour.isEmpty {
+                    Text("No voice detected on the last pass. Check the microphone and input channel in Settings, then try again.")
+                        .font(PitchLabDesign.TypeStyle.detail).foregroundStyle(PitchLabDesign.warmAction)
+                } else if practiceMode == .listen {
+                    Text(analysis?.notes.isEmpty == true ? "You can still listen to this recording." : "Ready to sing? Choose Match to practice with live pitch cues.")
+                        .font(PitchLabDesign.TypeStyle.detail).foregroundStyle(.secondary)
                 } else if playback.isPlaying && !liveContour.isEmpty {
                     Text("Listening to your attempt… Evaluation is ready when the phrase ends.")
                         .font(PitchLabDesign.TypeStyle.detail).foregroundStyle(.secondary).lineLimit(2)
                 } else {
-                    Text(liveContour.isEmpty ? "Choose Listen to hear the phrase, Match to practice the vocal guide, or Sing Along with the full track." : "Take captured. Evaluate this phrase for note-by-note feedback.")
+                    Text(liveContour.isEmpty ? "Sing through the highlighted notes. Scoring is automatic at the end." : "Take captured. Evaluate this phrase for note-by-note feedback.")
                         .font(PitchLabDesign.TypeStyle.detail).foregroundStyle(.secondary).lineLimit(2)
                 }
                 Spacer()
-                Button { liveContour.removeAll(); score = nil } label: { Image(systemName: "arrow.counterclockwise") }
-                    .help("Clear this attempt").disabled(liveContour.isEmpty)
-                Button(playback.isPlaying ? "Recording…" : "Evaluate Phrase", systemImage: playback.isPlaying ? "waveform" : "checkmark", action: evaluate)
-                    .buttonStyle(.borderedProminent).tint(PitchLabDesign.successAction).disabled(liveContour.isEmpty || playback.isPlaying)
+                if displayed != nil, let feedbackSession, !playback.isPlaying {
+                    comfortMenu(feedbackSession)
+                }
+                if displayed?.lesson != nil, practiceSidebarTab != .lesson {
+                    Button("Exercise") { practiceSidebarTab = .lesson }
+                }
+                if score != nil || (feedback.missedVoice && liveContour.isEmpty && !playback.isPlaying) {
+                    Button("Try again", systemImage: "arrow.counterclockwise", action: playSelectedPractice)
+                        .buttonStyle(.borderedProminent).disabled(isPreparingPlayback)
+                } else if practiceMode != .listen && !playback.isPlaying && !liveContour.isEmpty {
+                    Button(feedback.isScoring ? "Scoring…" : "Evaluate Phrase", systemImage: "checkmark") { evaluate() }
+                        .buttonStyle(.borderedProminent).tint(PitchLabDesign.successAction)
+                        .disabled(feedback.isScoring)
+                }
             }
-            if let score {
+            if let score = displayed {
                 ScrollView(.horizontal) {
                     HStack(spacing: 8) {
-                        ForEach(score.noteResults) { note in
-                            noteFeedbackChip(note)
+                        Text(playback.isPlaying ? "Pause to hear notes" : "Click to hear")
+                            .font(PitchLabDesign.TypeStyle.caption).foregroundStyle(.secondary)
+                        ForEach(Array(score.noteResults.enumerated()), id: \.element.id) { index, note in
+                            Button {
+                                guard let analysis, let target = selectedPracticePhrases.flatMap(\.notes).first(where: { $0.id == note.id }) else { return }
+                                playback.previewNote(target, vocalURL: URL(fileURLWithPath: analysis.vocal_stem))
+                            } label: { noteFeedbackChip(note, number: index + 1) }
+                            .buttonStyle(.plain).disabled(playback.isPlaying || isPreparingPlayback || isMonitoring)
+                            .help("Hear note \(index + 1) in the practice key")
                         }
                     }
                 }
@@ -785,52 +1256,83 @@ struct ContentView: View {
         .padding(.horizontal, 20).padding(.vertical, 11)
     }
 
-    private func noteFeedbackChip(_ note: NotePracticeResult) -> some View {
+    private func noteFeedbackChip(_ note: NotePracticeResult, number: Int) -> some View {
         let hasPitch = note.voicedFrameCount > 0
-        let color = hasPitch ? (note.pitchAccuracy >= 99 ? PitchLabDesign.successAction : PitchLabDesign.warmAction) : Color.secondary
-        let result = hasPitch ? "\(note.averageSignedCents >= 0 ? "+" : "")\(Int(note.averageSignedCents.rounded()))¢" : "Not heard"
+        let color = hasPitch ? (note.pitchAccuracy >= 80 && note.coverage >= 60 ? PitchLabDesign.successAction : PitchLabDesign.warmAction) : Color.secondary
+        let cents = Int(note.averageSignedCents.rounded())
+        let result = hasPitch ? "\(Int(note.pitchAccuracy.rounded()))% in tune · \(cents > 0 ? "+" : "")\(cents)¢" : "Not heard"
         return VStack(alignment: .leading, spacing: 2) {
-            Text(note.noteName).font(PitchLabDesign.TypeStyle.caption.weight(.semibold))
+            Text("\(number) · \(note.noteName)").font(PitchLabDesign.TypeStyle.caption.weight(.semibold))
             Text(result).font(PitchLabDesign.TypeStyle.technical).foregroundStyle(color)
         }
+        .help(hasPitch ? "Average \(Int(note.averageSignedCents.rounded()))¢ · \(Int(note.coverage.rounded()))% heard" : "Not heard")
         .padding(.horizontal, 9).padding(.vertical, 5)
         .background(color.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
         .accessibilityElement(children: .combine)
     }
 
-    private func playbackTimeBinding(_ analysis: SongAnalysis) -> Binding<Double> {
-        Binding(
-            get: { playback.currentTime },
-            set: { value in
-                playback.seek(to: value)
-                if isScrubbing,
-                   let phrase = analysis.phrases.first(where: { value >= $0.start_time && value <= $0.end_time }) {
-                    selectedPhraseID = phrase.id
-                }
-            }
-        )
+    private func clearTake() {
+        playback.stopNotePreview()
+        practicePass = PracticePass(guideEnabled: playback.isPlaying && guideEnabled)
+        mixedSpeed = false
+        skippedStart = false
+        feedbackSession = nil
+        liveContour.removeAll()
+        liveGuidance = LivePitchGuidance()
+        feedback = PracticeFeedback()
+    }
+
+    private func selectPhrase(_ id: String, at time: Double? = nil) {
+        guard let analysis, let index = analysis.phrases.firstIndex(where: { $0.id == id }) else { return }
+        if id != selectedPhraseID { endComparison() }
+        if index != 0 && phrasesPerPractice == Self.wholeSong { phrasesPerPractice = 1 }
+        let phrase = analysis.phrases[index]
+        selectedPhraseID = id
+        clearTake()
+        skippedStart = (time ?? phrase.start_time) > phrase.start_time
+        if let activeSongID { savePosition(activeSongID, phrase: index + 1) }
+        if playback.isPlaying, let last = selectedPracticePhrases.last {
+            playback.play(range: phrase.start_time...last.end_time, repeats: repeatsPhrase, from: time ?? phrase.start_time)
+        } else {
+            playback.seek(to: time ?? phrase.start_time)
+        }
+    }
+
+    private func seekInSong(_ seconds: Double) {
+        guard let analysis else { return }
+        if isScrubbing { playback.previewSeek(to: seconds); return }
+        if let first = selectedPracticePhrases.first, let last = selectedPracticePhrases.last,
+           seconds >= first.start_time, seconds < last.end_time {
+            clearTake()
+            skippedStart = seconds > first.start_time
+            playback.seek(to: seconds)
+        } else if let phrase = analysis.phrases.first(where: { seconds < $0.end_time }) ?? analysis.phrases.last {
+            selectPhrase(phrase.id, at: max(phrase.start_time, min(seconds, phrase.end_time)))
+        }
     }
 
     private func playSelectedPractice() {
-        guard let analysis else { return }
+        guard let analysis, exercise == nil, !showPerformance else { return }
         if playback.isPlaying {
             playback.pause(); stopPitchCapture(); return
         }
-        guard !isPreparingPlayback else { return }
+        guard !isPreparingPlayback, !controlledPractice || !feedback.isScoring else { return }
         guard let first = selectedPracticePhrases.first, let last = selectedPracticePhrases.last else { return }
+        playback.stopNotePreview()
         // Starting another take after a completed score must not mix old and new samples.
         // Keep the contour when resuming a paused take mid-phrase.
-        if score != nil {
+        if score != nil || feedback.isScoring || (feedback.missedVoice && liveContour.isEmpty) || (retest != nil && skippedStart) {
             playback.seek(to: first.start_time)
-            liveContour.removeAll(); score = nil
+            clearTake()
         } else if playback.currentTime < first.start_time || playback.currentTime >= last.end_time {
-            liveContour.removeAll(); score = nil
+            clearTake()
         }
-        guard vocalsEnabled || instrumentalEnabled else {
+        guard guideEnabled || (instrumentalEnabled && analysis.separation_mode != "isolated_vocal") || practiceMode != .listen else {
             importErrorTitle = "No playback tracks enabled"
             importError = "Turn on Vocals or Instrumental to hear the selected phrase."
             return
         }
+        let comparisonID = comparison?.id
         isPreparingPlayback = true
         Task { @MainActor in
             defer { isPreparingPlayback = false }
@@ -838,7 +1340,8 @@ struct ContentView: View {
                 try await playback.load(
                     vocalURL: URL(fileURLWithPath: analysis.vocal_stem),
                     instrumentalURL: URL(fileURLWithPath: analysis.instrumental_stem),
-                    vocalsEnabled: vocalsEnabled,
+                    originalURL: analysis.original_mix_path.map { URL(fileURLWithPath: $0) },
+                    vocalsEnabled: guideEnabled,
                     instrumentalEnabled: instrumentalEnabled
                 )
             } catch {
@@ -846,9 +1349,10 @@ struct ContentView: View {
                 importError = error.localizedDescription
                 return
             }
-            guard let first = selectedPracticePhrases.first,
+            guard comparisonID == comparison?.id, selection == .practice, self.analysis?.vocal_stem == analysis.vocal_stem,
+                  let first = selectedPracticePhrases.first,
                   let last = selectedPracticePhrases.last else { return }
-            playback.setStemPlayback(vocalsEnabled: vocalsEnabled, instrumentalEnabled: instrumentalEnabled)
+            applyTracks()
             if practiceMode == .listen {
                 stopPitchCapture()
             } else if !isMonitoring, !startPitchCapture() {
@@ -857,12 +1361,14 @@ struct ContentView: View {
             if metronomeEnabled {
                 do { try audio.startMetronome() }
                 catch {
+                    stopPitchCapture()
                     metronomeEnabled = false
                     importErrorTitle = "Metronome unavailable"
                     importError = "Could not start the metronome: \(error.localizedDescription)"
                     return
                 }
             }
+            practicePass.observeGuide(guideEnabled)
             playback.play(range: first.start_time...last.end_time, repeats: repeatsPhrase)
         }
     }
@@ -897,22 +1403,31 @@ struct ContentView: View {
     }
 
     private func startPitchCapture() -> Bool {
+        let attempt = UUID()
+        captureID = attempt
+        let defaults = UserDefaults.standard
+        let key = AudioDeviceManager.timingKey(input: defaults.string(forKey: "pitchlab.audioInputUID") ?? "",
+                                               output: defaults.string(forKey: "pitchlab.audioOutputUID") ?? "")
+        liveGuidance = LivePitchGuidance()
         audio.onLivePitchSampleDetected = { f0, confidence, sampleHostTime in
-            guard f0 > 0, confidence >= 0.3 else { return }
+            guard f0.isFinite, f0 > 0, confidence >= 0.65 else { return }
             DispatchQueue.main.async {
-                guard self.isMonitoring || self.practiceMode != .listen else { return }
-                let captureAge = max(0, ProcessInfo.processInfo.systemUptime - sampleHostTime)
-                let alignedTime = max(0, self.playback.currentMediaTime() - captureAge * self.playback.rate)
-                // Keep enough leading/trailing audio for the scorer's ±1 s
-                // phrase alignment search. A tight gate here discarded delayed
-                // starts before the scorer could align them.
-                if self.selectedPracticePhrases.contains(where: { alignedTime >= $0.start_time - 1.05 && alignedTime <= $0.end_time + 1.05 }) {
-                    self.liveContour.append((time: alignedTime, f0: Double(f0)))
-                }
+                guard self.captureID == attempt, self.isMonitoring, self.practiceMode != .listen,
+                      !self.isScrubbing, let song = self.analysis,
+                      let alignedTime = self.playback.captureTime(for: sampleHostTime) else { return }
+                let phrases = self.selectedPracticePhrases
+                guard phrases.contains(where: { alignedTime >= $0.start_time - 1.05 && alignedTime <= $0.end_time + 1.05 }) else { return }
+                self.liveContour.append((time: alignedTime, f0: Double(f0)))
+                let activeNotes = phrases.first { alignedTime >= $0.start_time && alignedTime < $0.end_time }?.notes ?? []
+                let cue = self.practiceMode == .match ? PitchScorer.guidance(at: alignedTime, userHz: Double(f0),
+                    notes: activeNotes, reference: song.pitch_contour,
+                    tolerance: self.practiceLevel, matchOctaves: self.matchOctaves) : nil
+                self.liveGuidance.observe(cue, at: sampleHostTime)
             }
         }
         do {
-            try audio.startLiveInputMonitoring()
+            try audio.startLiveInputMonitoring(channel: inputChannel)
+            playback.captureTiming = PracticeCaptureTiming(milliseconds: defaults.integer(forKey: key))
             isMonitoring = true
             return true
         } catch {
@@ -928,21 +1443,51 @@ struct ContentView: View {
     }
 
     private func selectAudioOutput(_ uniqueID: String?) throws {
+        headphonesConfirmed = false
         try audio.selectMetronomeOutputDevice(uniqueID: uniqueID)
         playback.setOutputDevice(uniqueID: uniqueID)
     }
 
     private func stopPitchCapture() {
+        audio.onLivePitchSampleDetected = nil
+        playback.captureTiming = nil
+        liveGuidance = LivePitchGuidance()
         guard isMonitoring else { return }
         audio.stop()
         isMonitoring = false
+    }
+
+    private func comfortMenu(_ session: PracticeSession) -> some View {
+        let label = session.result.feltComfortable.map { $0 ? "Comfortable" : "Not comfortable" } ?? "How did it feel?"
+        return Menu {
+            Button("Comfortable") { rateComfort(true, session: session) }
+            Button("Not comfortable") { rateComfort(false, session: session) }
+            if session.result.feltComfortable != nil {
+                Button("Clear rating") { rateComfort(nil, session: session) }
+            }
+        } label: { Text(label) }
+        .fixedSize().controlSize(.small)
+        .help("Optional rating for this whole take. It never changes your score.")
+    }
+
+    private func rateComfort(_ value: Bool?, session: PracticeSession) {
+        do {
+            let updated = try PracticeSessionStore().setComfort(value, for: session)
+            if let index = savedSessions.firstIndex(where: { $0.id == session.id }) { savedSessions[index] = updated }
+            if feedbackSession?.id == session.id { feedbackSession = updated }
+            if value == false { keyProgress.markUncomfortable(sessionID: session.id) }
+            rangeRevision = UUID()
+        } catch {
+            importErrorTitle = "Could not save comfort rating"
+            importError = error.localizedDescription
+        }
     }
 
     private var progressView: some View {
         ScrollView {
         VStack(alignment: .leading, spacing: 18) {
             pageHeading("Progress", subtitle: "Review saved phrase scores and pitch feedback.")
-            if let score {
+            if let score = score ?? savedSessions.first?.result {
                 HStack(spacing: 12) {
                     metric("Overall", value: "\(Int(score.overallScore))%")
                     metric("Pitch accuracy", value: "\(Int(score.pitchAccuracy))%")
@@ -955,23 +1500,56 @@ struct ContentView: View {
                     .buttonStyle(.bordered).tint(PitchLabDesign.secondaryAction)
             }
             if !savedSessions.isEmpty {
-                Text("Recent practice").font(PitchLabDesign.TypeStyle.section).padding(.top, 6)
-                ForEach(savedSessions.prefix(30)) { session in
+                RangeProgressView(rate: playback.rate, level: practiceLevel, revision: rangeRevision)
+                Text("Practice history").font(PitchLabDesign.TypeStyle.section).padding(.top, 6)
+                ForEach(savedSessions) { session in
                     HStack(spacing: 12) {
                         Image(systemName: "waveform").foregroundStyle(PitchLabDesign.accent)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(session.songName).font(PitchLabDesign.TypeStyle.detail.weight(.semibold))
+                            if let key = session.result.keyContext {
+                                let offset = key.steps == 0 ? "Original key" : String(format: "%+d semitones", key.steps)
+                                let speed = key.rate.map { "\(Int(($0 * 100).rounded()))% speed" } ?? "Mixed speed"
+                                Text("\(offset) · \(speed)").font(.caption).foregroundStyle(.secondary)
+                            }
                             Text("\(session.phraseName) · \(session.createdAt.formatted(date: .abbreviated, time: .shortened))")
                                 .font(PitchLabDesign.TypeStyle.caption).foregroundStyle(.secondary)
+                            if let usedGuide = session.result.usedVocalGuide {
+                                Text(usedGuide ? "Vocal guide used" : "Vocal guide off throughout").font(.caption)
+                            }
+                            if session.result.completedSelection == true { comfortMenu(session) }
+                            if let review = session.result.exerciseReview {
+                                DisclosureGroup("Song retest · \(review.label)") {
+                                    ExerciseReviewView(review: review)
+                                }.font(.caption)
+                            }
+                            if let take = session.result.comparison {
+                                Text("Comparison · \(take.step.title)").font(.caption.bold())
+                                if let report = take.report {
+                                    DisclosureGroup("Compare hum, vowels & lyrics") {
+                                        ComparisonReportView(report: report, count: take.commonNotes)
+                                    }.font(.caption)
+                                }
+                            }
+                            if let lesson = session.result.lesson {
+                                DisclosureGroup(lesson.skill) {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(session.result.feedback)
+                                        Text(lesson.exercise)
+                                        Text(lesson.goal).foregroundStyle(.secondary)
+                                    }.frame(maxWidth: .infinity, alignment: .leading)
+                                }.font(.caption)
+                            }
                         }
                         Spacer()
-                        Text("\(Int(session.result.pitchAccuracy))%")
+                        Text("Overall \(Int(session.result.overallScore))%")
                             .font(PitchLabDesign.TypeStyle.metric.monospacedDigit()).foregroundStyle(PitchLabDesign.successAction)
                         Text("\(String(format: "%.1f", session.result.averageCentsError))¢")
                             .font(PitchLabDesign.TypeStyle.technical).foregroundStyle(.secondary)
                     }
                     .padding(12).background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 11))
                 }
+                if moreHistory { Button("Show older takes") { refreshSavedSessions(append: true) } }
             }
         }.padding(28).frame(maxWidth: 900, alignment: .leading)
         }
@@ -999,24 +1577,70 @@ struct ContentView: View {
         }.padding(28)
     }
 
-    private func evaluate() {
-        let targetNotes = selectedPracticePhrases.flatMap(\.notes)
-        guard !targetNotes.isEmpty else { return }
-        let result = PitchScorer.evaluateAttempt(userContour: liveContour, targetNotes: targetNotes, tolerance: .intermediate)
-        score = result
-        guard let analysis, let first = selectedPracticePhrases.first, let last = selectedPracticePhrases.last else { return }
+    private func evaluate(repeating: Bool = false, completed: Bool = false) {
+        let phrases = selectedPracticePhrases
+        let targetNotes = phrases.flatMap(\.notes)
+        guard score == nil, !feedback.isScoring, !liveContour.isEmpty, !targetNotes.isEmpty,
+              let analysis, let first = phrases.first, let last = phrases.last else { return }
+        let ticket = feedback.begin(repeating: repeating)
+        let drill = comparison
+        let pendingRetest = retest
+        let context = keyContext
+        let take = liveContour
+        let pass = practicePass
+        let octaves = matchOctaves
+        let level = practiceLevel
         let songName = URL(fileURLWithPath: analysis.audio_path).deletingPathExtension().lastPathComponent
-        do {
-            let firstNumber = (analysis.phrases.firstIndex(where: { $0.id == first.id }) ?? 0) + 1
-            let lastNumber = (analysis.phrases.firstIndex(where: { $0.id == last.id }) ?? 0) + 1
-            let label = firstNumber == lastNumber ? "Phrase \(firstNumber)" : "Phrases \(firstNumber)–\(lastNumber)"
-            let saved = try PracticeSessionStore.shared.save(songName: songName, fileHash: analysis.file_hash, phraseName: label, result: result)
-            savedSessions.insert(saved, at: 0)
-        } catch { importError = "Your score was calculated but could not be saved: \(error.localizedDescription)" }
+        let firstNumber = (analysis.phrases.firstIndex(where: { $0.id == first.id }) ?? 0) + 1
+        let lastNumber = (analysis.phrases.firstIndex(where: { $0.id == last.id }) ?? 0) + 1
+        let label = firstNumber == lastNumber ? "Phrase \(firstNumber)" : "Phrases \(firstNumber)–\(lastNumber)"
+        Task {
+            var result = await Task.detached(priority: .userInitiated) {
+                PitchScorer.evaluateAttempt(userContour: take, targetNotes: targetNotes, tolerance: level,
+                                            referenceContour: analysis.pitch_contour, matchOctaves: octaves)
+            }.value
+            result.keyContext = context
+            result.completedSelection = completed
+            result.isLoopPass = repeating || pass.automaticLoop
+            result.usedVocalGuide = pass.usedVocalGuide
+            if let drill { result.comparison = drill.assess(result) }
+            if let pendingRetest, pendingRetest.id == retest?.id {
+                result.exerciseReview = pendingRetest.review(result)
+            }
+            // A later loop or another song may now own the feedback panel.
+            let accepted = feedback.finish(ticket, result: result)
+            if accepted {
+                if result.exerciseReview != nil { retest = nil }
+                feedbackSession = nil
+            } else {
+                result.exerciseReview = nil
+            }
+            do {
+                let saved = try PracticeSessionStore().save(songName: songName, fileHash: analysis.file_hash, phraseName: label, result: result)
+                if accepted {
+                    keyProgress.record(result, sessionID: saved.id)
+                    if completed { feedbackSession = saved }
+                }
+                savedSessions.insert(saved, at: 0)
+                rangeRevision = UUID()
+            } catch {
+                if accepted && drill == nil { keyProgress = KeyProgress() }
+                importErrorTitle = "Could not save practice history"
+                importError = error.localizedDescription
+            }
+        }
     }
 
-    private func refreshSavedSessions() {
-        savedSessions = (try? PracticeSessionStore.shared.recentSessions()) ?? []
+    private func refreshSavedSessions(append: Bool = false) {
+        do {
+            let page = try PracticeSessionStore().recentSessions(limit: 31, offset: append ? savedSessions.count : 0)
+            moreHistory = page.count > 30
+            if !append { savedSessions.removeAll() }
+            savedSessions.append(contentsOf: page.prefix(30))
+        } catch {
+            importErrorTitle = "Could not read practice history"
+            importError = error.localizedDescription
+        }
     }
 
     private func exportVocalMIDI(_ analysis: SongAnalysis) {
@@ -1033,56 +1657,29 @@ struct ContentView: View {
     }
 
     private func transcribeLyricsLocally(_ analysis: SongAnalysis, suppliedLyrics: String? = nil) async throws -> String {
-        let sourceFile = URL(fileURLWithPath: #filePath)
-        let root = sourceFile.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let pythonRuntime = LocalPythonRuntime(root: root)
-        let script = root.appendingPathComponent("analysis-engine/transcribe_lyrics.py").path
         let outputURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("pitchlab-lyrics-\(UUID().uuidString).lrc")
         let lyricsInputURL = suppliedLyrics.map { _ in
             FileManager.default.temporaryDirectory.appendingPathComponent("pitchlab-lyrics-\(UUID().uuidString).txt")
         }
+        defer {
+            try? FileManager.default.removeItem(at: outputURL)
+            if let lyricsInputURL { try? FileManager.default.removeItem(at: lyricsInputURL) }
+        }
+        var arguments = ["--audio", analysis.vocal_stem, "--output", outputURL.path]
         if let suppliedLyrics, let lyricsInputURL {
             try suppliedLyrics.write(to: lyricsInputURL, atomically: true, encoding: .utf8)
+            arguments += ["--lyrics-input", lyricsInputURL.path]
         }
-        return try await Task.detached(priority: .userInitiated) {
-            let process = Process()
-            process.executableURL = pythonRuntime.executableURL
-            process.environment = pythonRuntime.environment
-            process.currentDirectoryURL = root
-            process.arguments = [script, "--audio", analysis.vocal_stem, "--output", outputURL.path]
-            if let lyricsInputURL {
-                process.arguments?.append(contentsOf: ["--lyrics-input", lyricsInputURL.path])
-            }
-            let stdout = Pipe()
-            let stderr = Pipe()
-            process.standardOutput = stdout
-            process.standardError = stderr
-            do {
-                try process.run()
-                process.waitUntilExit()
-                let output = stdout.fileHandleForReading.readDataToEndOfFile()
-                let errors = stderr.fileHandleForReading.readDataToEndOfFile()
-                guard process.terminationStatus == 0,
-                      let lyrics = try? String(contentsOf: outputURL, encoding: .utf8),
-                      !lyrics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                    let message = String(data: errors.isEmpty ? output : errors, encoding: .utf8) ?? ""
-                    throw NSError(domain: "PitchLabLyrics", code: Int(process.terminationStatus), userInfo: [NSLocalizedDescriptionKey: message.isEmpty ? "Local transcription did not produce timed lyrics." : message])
-                }
-                try? FileManager.default.removeItem(at: outputURL)
-                if let lyricsInputURL { try? FileManager.default.removeItem(at: lyricsInputURL) }
-                return lyrics
-            } catch {
-                try? FileManager.default.removeItem(at: outputURL)
-                if let lyricsInputURL { try? FileManager.default.removeItem(at: lyricsInputURL) }
-                throw error
-            }
-        }.value
+        try await LocalPythonRuntime.run("transcribe_lyrics.py", arguments: arguments)
+        let lyrics = try String(contentsOf: outputURL, encoding: .utf8)
+        guard !lyrics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw NSError(domain: "PitchLabLyrics", code: 1, userInfo: [NSLocalizedDescriptionKey: "No timed lyrics were detected."])
+        }
+        return lyrics
     }
 
     private func generatePhraseLesson(phrase: PracticePhrase, analysis: SongAnalysis) async throws -> PhraseTeacherLesson {
-        let sourceFile = URL(fileURLWithPath: #filePath)
-        let root = sourceFile.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let markers = (analysis.technique_markers ?? []).filter { $0.start_time < phrase.end_time && $0.end_time >= phrase.start_time }
         let evidence: [String: Any] = [
             "phrase_number": (analysis.phrases.firstIndex(where: { $0.id == phrase.id }) ?? 0) + 1,
@@ -1099,9 +1696,7 @@ struct ContentView: View {
             }
         ]
         let data = try JSONSerialization.data(withJSONObject: evidence, options: [.sortedKeys])
-        let pythonRuntime = LocalPythonRuntime(root: root)
-        let script = root.appendingPathComponent("analysis-engine/phrase_teacher.py")
-        return try await PhraseTeacherService.generate(evidence: data, python: pythonRuntime.executableURL, environment: pythonRuntime.environment, script: script)
+        return try await PhraseTeacherService.generate(evidence: data)
     }
 
     private func tempoLabel(_ analysis: SongAnalysis) -> String {
@@ -1112,11 +1707,81 @@ struct ContentView: View {
         return "\(Int(bpm.rounded())) BPM"
     }
 
+    private func refreshSongs() {
+        do { songs = try SongLibrary().entries() }
+        catch { importErrorTitle = "Could not read Songs"; importError = error.localizedDescription }
+    }
+
+    private func openSong(_ id: UUID) {
+        guard !isAnalyzing, !isPreparingPlayback else { return }
+        isPreparingPlayback = true
+        Task {
+            defer { isPreparingPlayback = false }
+            do {
+                let song = try await Task.detached { try SongLibrary().open(id) }.value
+                await activate(song, id: id)
+            } catch { importErrorTitle = "Could not open song"; importError = error.localizedDescription }
+        }
+    }
+
+    private func savePosition(_ id: UUID, phrase: Int) {
+        do {
+            let entry = try SongLibrary().bookmark(id, phrase: phrase)
+            songs.removeAll { $0.id == id }
+            songs.insert(entry, at: 0)
+        } catch {
+            importErrorTitle = "Could not save practice position"
+            importError = error.localizedDescription
+        }
+    }
+
+    private func activate(_ original: SongAnalysis, id: UUID) async {
+        let stored = UserDefaults.standard.array(forKey: "pitchlab.keys.\(id.uuidString)") as? [Int] ?? []
+        let keys = stored.count == 2 && stored.allSatisfy({ PracticeKey.offsets.contains($0) }) ? stored : [0, 0]
+        var result = original
+        var files: PracticeKeyRender?
+        preparingKey = keys[0] != 0
+        defer { preparingKey = false }
+        do {
+            (result, files) = try await PracticeKeyRender.prepare(original: original, steps: keys[0])
+        } catch {
+            importErrorTitle = "Saved key unavailable — opened in original key"
+            importError = error.localizedDescription
+        }
+        endComparison()
+        stopPitchCapture()
+        playback.stop()
+        clearTake()
+        originalSong = original
+        keySteps = files == nil ? 0 : keys[0]
+        goalSteps = keys[1]
+        keyProgress = KeyProgress()
+        headphonesConfirmed = false
+        practiceMode = .listen
+        if phrasesPerPractice == Self.wholeSong { phrasesPerPractice = 1 }
+        if result.separation_mode == "isolated_vocal" { vocalsEnabled = true }
+        analysis = result
+        songDifficulty = SongDifficulty(notes: result.notes)
+        lyricsText = UserDefaults.standard.string(forKey: "lyrics.\(result.file_hash)") ?? ""
+        activeSongID = id
+        let number = songs.first(where: { $0.id == id })?.lastPhrase ?? 1
+        let index = min(max(0, number - 1), max(0, result.phrases.count - 1))
+        playback.load(url: URL(fileURLWithPath: result.original_mix_path ?? result.vocal_stem))
+        keyRender = files
+        if !result.phrases.isEmpty { selectPhrase(result.phrases[index].id) }
+        selection = .practice
+    }
+
     private func importSong() {
+        guard exercise == nil, !showPerformance, !isAnalyzing, !isPreparingPlayback else { return }
         importErrorTitle = "Couldn’t import audio"
         let panel = NSOpenPanel()
         panel.title = "Choose audio for practice"
-        panel.allowedContentTypes = [.audio]
+        panel.allowedContentTypes = ["mp3", "wav", "flac", "m4a", "aac", "aiff", "aif", "caf", "ogg"].compactMap { UTType(filenameExtension: $0) }
+        let isolated = NSButton(checkboxWithTitle: "Isolated vocal (no instruments, no separation model needed)", target: nil, action: nil)
+        isolated.sizeToFit()
+        panel.accessoryView = isolated
+        panel.isAccessoryViewDisclosed = true
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
@@ -1124,59 +1789,23 @@ struct ContentView: View {
         analysisMessage = "Opening audio and checking its format"
         separationProgress = nil
         withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) { isAnalyzing = true }
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let pythonRuntime = LocalPythonRuntime(root: root)
-        let cli = root.appendingPathComponent("analysis-engine/cli.py").path
-        let output = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("pitchlab-\(UUID().uuidString)").path
-        Task.detached(priority: .userInitiated) {
-            let process = Process()
-            process.executableURL = pythonRuntime.executableURL
-            process.currentDirectoryURL = root
-            process.environment = pythonRuntime.environment
-            process.arguments = [cli, "--audio", url.path, "--outdir", output, "--mode", "demucs_local"]
-            let errors = Pipe()
-            process.standardError = errors
-            errors.fileHandleForReading.readabilityHandler = { handle in
-                let data = handle.availableData
-                guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-                for line in text.split(whereSeparator: \.isNewline) {
-                    let prefix = "PITCHLAB_PROGRESS|"
-                    guard line.hasPrefix(prefix),
-                          let eventData = String(line.dropFirst(prefix.count)).data(using: .utf8),
-                          let event = try? JSONDecoder().decode(AnalysisProgressEvent.self, from: eventData) else { continue }
+        let vocalOnly = isolated.state == .on
+        let limit = profile.isCalibrated ? min(12, max(0.75, profile.breath.mptSeconds * 0.75)) : 12
+        Task {
+            defer { isAnalyzing = false }
+            do {
+                let id = UUID()
+                let result = try await SongLibrary().importSong(from: url, isolated: vocalOnly, phraseLimit: limit, id: id) { data in
+                    guard let event = try? JSONDecoder().decode(AnalysisProgressEvent.self, from: data) else { return }
                     Task { @MainActor in
                         analysisStage = event.stage
                         analysisMessage = event.message
                         separationProgress = event.stage == "separation" ? event.percent.map { Double($0) / 100 } : nil
                     }
                 }
-            }
-            do {
-                try process.run()
-                errors.fileHandleForWriting.closeFile()
-                process.waitUntilExit()
-                errors.fileHandleForReading.readabilityHandler = nil
-                let errorText = String(data: errors.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                let json = URL(fileURLWithPath: output).appendingPathComponent("analysis.json")
-                guard process.terminationStatus == 0,
-                      let data = try? Data(contentsOf: json),
-                      let result = try? JSONDecoder().decode(SongAnalysis.self, from: data) else {
-                    throw NSError(domain: "PitchLabImport", code: Int(process.terminationStatus), userInfo: [NSLocalizedDescriptionKey: errorText.isEmpty ? "Audio analysis did not produce a result." : errorText])
-                }
-                await MainActor.run {
-                    withAnimation(.spring(response: 0.5, dampingFraction: 0.88)) { isAnalyzing = false }
-                    stopPitchCapture()
-                    playback.stop()
-                    analysis = result
-                    lyricsText = UserDefaults.standard.string(forKey: "lyrics.\(result.file_hash)") ?? ""
-                    selectedPhraseID = result.phrases.first?.id ?? ""
-                    playback.load(url: URL(fileURLWithPath: result.original_mix_path ?? result.audio_path))
-                    if let firstPhrase = result.phrases.first { playback.seek(to: firstPhrase.start_time) }
-                    selection = .practice
-                    score = nil
-                    liveContour.removeAll()
-                }
-            } catch { await MainActor.run { isAnalyzing = false; importError = error.localizedDescription } }
+                refreshSongs()
+                await activate(result, id: id)
+            } catch { importError = error.localizedDescription }
         }
     }
 

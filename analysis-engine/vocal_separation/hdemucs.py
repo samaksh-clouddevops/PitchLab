@@ -18,12 +18,16 @@ def _model_cache_dir() -> Path:
 
 def separate_with_hdemucs(audio_path: str, vocal_out: str, inst_out: str, segment_seconds: float = 10.0, overlap_seconds: float = 0.5) -> None:
     """Write aligned vocal and accompaniment WAV stems using local model weights."""
+    checkpoint = _model_cache_dir() / "torchaudio" / "models" / "hdemucs_high_trained.pt"
+    if not checkpoint.is_file():
+        raise FileNotFoundError(f"Install the local Hybrid Demucs weights at {checkpoint} for mixed songs, "
+                                "or choose Isolated vocal for a vocal-only recording.")
     import torch
     import torchaudio
 
-    torch.hub.set_dir(str(_model_cache_dir()))
-    bundle = torchaudio.pipelines.HDEMUCS_HIGH_MUSDB_PLUS
-    model = bundle.get_model()
+    # get_model() can initiate a download. Load only the installed state dict.
+    model = torchaudio.models.hdemucs_high(sources=["drums", "bass", "other", "vocals"])
+    model.load_state_dict(torch.load(checkpoint, map_location="cpu", weights_only=True))
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
     model = model.to(device).eval()
 
@@ -31,9 +35,10 @@ def separate_with_hdemucs(audio_path: str, vocal_out: str, inst_out: str, segmen
     if samples.shape[1] == 1:
         samples = np.repeat(samples, 2, axis=1)
     mix = torch.from_numpy(samples.T.copy())
-    if sample_rate != bundle.sample_rate:
-        mix = torchaudio.functional.resample(mix, sample_rate, bundle.sample_rate)
-        sample_rate = bundle.sample_rate
+    model_rate = torchaudio.pipelines.HDEMUCS_HIGH_MUSDB_PLUS.sample_rate
+    if sample_rate != model_rate:
+        mix = torchaudio.functional.resample(mix, sample_rate, model_rate)
+        sample_rate = model_rate
 
     reference = mix.mean(dim=0)
     mean = reference.mean()

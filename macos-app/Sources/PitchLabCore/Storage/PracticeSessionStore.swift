@@ -7,7 +7,7 @@ public struct PracticeSession: Codable, Identifiable, Sendable {
     public let songName: String
     public let fileHash: String
     public let phraseName: String
-    public let result: ScoreResult
+    public fileprivate(set) var result: ScoreResult
 
     public init(songName: String, fileHash: String, phraseName: String, result: ScoreResult, createdAt: Date = Date()) {
         self.id = UUID().uuidString
@@ -42,6 +42,7 @@ public final class PracticeSessionStore: @unchecked Sendable {
     }()
 
     private var database: OpaquePointer?
+    let recordingsURL: URL
     private let lock = NSLock()
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
@@ -55,6 +56,7 @@ public final class PracticeSessionStore: @unchecked Sendable {
             try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
             url = support.appendingPathComponent("practice.sqlite3")
         }
+        recordingsURL = url.deletingLastPathComponent().appendingPathComponent("Recordings", isDirectory: true)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         guard sqlite3_open(url.path, &database) == SQLITE_OK else {
             let reason = database.map { String(cString: sqlite3_errmsg($0)) } ?? "unknown SQLite error"
@@ -70,6 +72,7 @@ public final class PracticeSessionStore: @unchecked Sendable {
                 result_json BLOB NOT NULL
             );
             CREATE INDEX IF NOT EXISTS practice_sessions_date ON practice_sessions(created_at DESC);
+            CREATE INDEX IF NOT EXISTS practice_sessions_song_date ON practice_sessions(file_hash, created_at DESC);
             """)
     }
 
@@ -78,7 +81,12 @@ public final class PracticeSessionStore: @unchecked Sendable {
     @discardableResult
     public func save(songName: String, fileHash: String, phraseName: String, result: ScoreResult) throws -> PracticeSession {
         let session = PracticeSession(songName: songName, fileHash: fileHash, phraseName: phraseName, result: result)
-        let encodedResult = try JSONEncoder().encode(result)
+        try insert(session)
+        return session
+    }
+
+    func insert(_ session: PracticeSession) throws {
+        let encodedResult = try JSONEncoder().encode(session.result)
         lock.lock(); defer { lock.unlock() }
         let sql = "INSERT INTO practice_sessions (id, created_at, song_name, file_hash, phrase_name, result_json) VALUES (?, ?, ?, ?, ?, ?);"
         var statement: OpaquePointer?
@@ -97,20 +105,73 @@ public final class PracticeSessionStore: @unchecked Sendable {
         guard sqlite3_step(statement) == SQLITE_DONE else {
             throw PracticeSessionStoreError.write(database.map { String(cString: sqlite3_errmsg($0)) } ?? "Could not save session")
         }
-        return session
     }
 
-    public func recentSessions(limit: Int = 30) throws -> [PracticeSession] {
+    public func deletePerformance(_ session: PracticeSession) throws {
+        let folder = try performanceFolder(session)
         lock.lock(); defer { lock.unlock() }
         var statement: OpaquePointer?
-        let sql = "SELECT id, created_at, song_name, file_hash, phrase_name, result_json FROM practice_sessions ORDER BY created_at DESC LIMIT ?;"
+        let sql = "DELETE FROM practice_sessions WHERE id = ? AND file_hash = ? AND phrase_name = ?;"
+        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+            throw PracticeSessionStoreError.statement("Could not prepare recording deletion")
+        }
+        defer { sqlite3_finalize(statement) }
+        bind(session.id, to: 1, in: statement)
+        bind(session.fileHash, to: 2, in: statement)
+        bind(session.phraseName, to: 3, in: statement)
+        // Remove audio first: a failed filesystem operation must leave a visible, retryable entry.
+        if FileManager.default.fileExists(atPath: folder.path) { try FileManager.default.removeItem(at: folder) }
+        guard sqlite3_step(statement) == SQLITE_DONE else {
+            throw PracticeSessionStoreError.write("Could not delete the performance score")
+        }
+    }
+
+    /// Scores are immutable after saving, except for this optional self-report.
+    public func setComfort(_ comfortable: Bool?, for session: PracticeSession) throws -> PracticeSession {
+        var updated = session
+        updated.result.feltComfortable = comfortable
+        let encoded = try JSONEncoder().encode(updated.result)
+        lock.lock(); defer { lock.unlock() }
+        var statement: OpaquePointer?
+        let sql = "UPDATE practice_sessions SET result_json = ? WHERE id = ?;"
+        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+            throw PracticeSessionStoreError.statement("Could not prepare comfort rating.")
+        }
+        defer { sqlite3_finalize(statement) }
+        _ = encoded.withUnsafeBytes { sqlite3_bind_blob(statement, 1, $0.baseAddress, Int32($0.count), transient) }
+        bind(session.id, to: 2, in: statement)
+        guard sqlite3_step(statement) == SQLITE_DONE, sqlite3_changes(database) == 1 else {
+            throw PracticeSessionStoreError.write("Could not save comfort rating.")
+        }
+        return updated
+    }
+
+    public func recentSessions(limit: Int = 30, offset: Int = 0, fileHash: String? = nil) throws -> [PracticeSession] {
+        var sessions: [PracticeSession] = []
+        try readSessions(limit: min(200, max(1, limit)), offset: offset, fileHash: fileHash) { sessions.append($0) }
+        return sessions
+    }
+
+    /// One ordered snapshot. Mastery needs older phrases beyond the first history page.
+    /// The visitor runs under the store lock; it must not re-enter the store.
+    func readSessions(limit: Int, offset: Int, fileHash: String?, visit: (PracticeSession) throws -> Void) throws {
+        lock.lock(); defer { lock.unlock() }
+        var statement: OpaquePointer?
+        let filter = fileHash == nil ? "" : "WHERE file_hash = ?3"
+        let sql = "SELECT id, created_at, song_name, file_hash, phrase_name, result_json FROM practice_sessions \(filter) ORDER BY created_at DESC, rowid DESC LIMIT ?1 OFFSET ?2;"
         guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
             throw PracticeSessionStoreError.statement(database.map { String(cString: sqlite3_errmsg($0)) } ?? "Could not prepare session query")
         }
         defer { sqlite3_finalize(statement) }
-        sqlite3_bind_int(statement, 1, Int32(min(200, max(1, limit))))
-        var sessions: [PracticeSession] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        sqlite3_bind_int64(statement, 1, Int64(limit))
+        sqlite3_bind_int64(statement, 2, Int64(max(0, offset)))
+        if let fileHash { bind(fileHash, to: 3, in: statement) }
+        while true {
+            let step = sqlite3_step(statement)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW else {
+                throw PracticeSessionStoreError.statement(database.map { String(cString: sqlite3_errmsg($0)) } ?? "Could not read history")
+            }
             guard let id = text(statement, column: 0),
                   let songName = text(statement, column: 2),
                   let fileHash = text(statement, column: 3),
@@ -119,9 +180,8 @@ public final class PracticeSessionStore: @unchecked Sendable {
             guard let blob = sqlite3_column_blob(statement, 5), length > 0,
                   let result = try? JSONDecoder().decode(ScoreResult.self, from: Data(bytes: blob, count: length)) else { continue }
             let date = Date(timeIntervalSince1970: sqlite3_column_double(statement, 1))
-            sessions.append(PracticeSession(id: id, createdAt: date, songName: songName, fileHash: fileHash, phraseName: phraseName, result: result))
+            try visit(PracticeSession(id: id, createdAt: date, songName: songName, fileHash: fileHash, phraseName: phraseName, result: result))
         }
-        return sessions
     }
 
     private func execute(_ sql: String) throws {

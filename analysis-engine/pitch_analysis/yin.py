@@ -42,8 +42,11 @@ def fast_yin(
         f0: estimated fundamental frequency in Hz (0.0 for unvoiced/silence)
         confidence: pitch confidence [0.0, 1.0]
     """
-    min_period = int(sr / fmax)
-    max_period = int(sr / fmin)
+    min_period = max(1, int(sr / fmax))
+    max_period = min(frame_length // 2, int(np.ceil(sr / fmin)))
+    if max_period <= min_period:
+        raise ValueError("Analysis window too short for this sample rate and pitch range")
+    tau = np.arange(max_period + 2)  # include both interpolation neighbors
     n_frames = (len(audio) - frame_length) // hop_length + 1
     
     if n_frames <= 0:
@@ -57,7 +60,7 @@ def fast_yin(
 
     for i in range(n_frames):
         start = i * hop_length
-        frame = audio[start : start + frame_length]
+        frame = np.asarray(audio[start : start + frame_length], dtype=np.float64)
         
         # Energy check for silence
         rms = np.sqrt(np.mean(frame ** 2))
@@ -69,57 +72,47 @@ def fast_yin(
         n = frame_length
         f_fft = np.fft.rfft(frame, 2 * n)
         power_spec = f_fft * np.conj(f_fft)
-        acf = np.fft.irfft(power_spec)[:max_period + 1]
-        
-        # Energy terms
-        energy = np.cumsum(frame ** 2)
-        total_energy = energy[-1]
-        
-        # d(tau) = r(0) + r_tau(0) - 2 * acf(tau)
-        tau = np.arange(max_period + 1)
-        r0 = total_energy
-        d = r0 + r0 - 2 * acf
-        # Safeguard numerical precision
-        d = np.maximum(0, d)
-        
-        # Step 2: Cumulative Mean Normalized Difference Function (CMNDF)
-        cmndf = np.zeros_like(d)
-        cmndf[0] = 1.0
-        cumsum = 0.0
-        for t_idx in range(1, len(d)):
-            cumsum += d[t_idx]
-            cmndf[t_idx] = d[t_idx] / (cumsum / t_idx) if cumsum > 0 else 1.0
-            
-        # Step 3: Absolute thresholding
-        best_tau = 0
-        for t_idx in range(min_period, max_period):
-            if cmndf[t_idx] < trough_threshold:
-                # Seek local minimum
-                while t_idx + 1 < max_period and cmndf[t_idx + 1] < cmndf[t_idx]:
-                    t_idx += 1
-                best_tau = t_idx
-                break
-                
-        if best_tau == 0:
-            # Fallback to global minimum in range
-            best_tau = min_period + np.argmin(cmndf[min_period:max_period])
+        acf = np.fft.irfft(power_spec)[:len(tau)]
+        # Match the autocorrelation's overlap: [0,n-tau) and [tau,n).
+        energy = np.concatenate(([0.0], np.cumsum(frame * frame)))
+        d = np.maximum(0, energy[n - tau] + (energy[n] - energy[tau]) - 2 * acf)
+        d[0] = 0
+        cumulative = np.cumsum(d)
+        cmndf = np.divide(d * tau, cumulative, out=np.ones_like(d), where=cumulative > 0)
+
+        candidates = cmndf[min_period:max_period + 1]
+        below = np.flatnonzero(candidates < trough_threshold)
+        if len(below):
+            best_tau = min_period + int(below[0])
+            while best_tau < max_period and cmndf[best_tau + 1] < cmndf[best_tau]:
+                best_tau += 1
+
+            # A dominant second harmonic can make half a cycle look periodic.
+            # Check near twice the lag, but require both an absolute and relative
+            # improvement: clean higher notes also repeat after two cycles.
+            first = cmndf[best_tau]
+            doubled = 2 * best_tau
+            radius = max(2, doubled // 50)
+            left = doubled - radius
+            if first >= 0.025 and left > best_tau and left <= max_period:
+                right = min(max_period, doubled + radius)
+                longer = left + int(np.argmin(cmndf[left:right + 1]))
+                value = cmndf[longer]
+                if (value <= first * 0.4 and first - value >= 0.025
+                        and value <= cmndf[longer - 1] and value <= cmndf[longer + 1]):
+                    best_tau = longer
+        else:
+            best_tau = min_period + np.argmin(candidates)
             if cmndf[best_tau] > 0.45: # unvoiced
                 best_tau = 0
 
         if best_tau > 0:
             # Parabolic interpolation for sub-sample accuracy
-            if 0 < best_tau < max_period:
-                alpha = cmndf[best_tau - 1]
-                beta = cmndf[best_tau]
-                gamma = cmndf[best_tau + 1]
-                denom = 2 * (alpha - 2 * beta + gamma)
-                if abs(denom) > 1e-6:
-                    delta = (alpha - gamma) / denom
-                    interp_tau = best_tau + delta
-                else:
-                    interp_tau = float(best_tau)
-            else:
-                interp_tau = float(best_tau)
+            alpha, beta, gamma = cmndf[best_tau - 1:best_tau + 2]
+            denom = 2 * (alpha - 2 * beta + gamma)
+            interp_tau = float(best_tau)
+            if denom > 1e-6:
+                interp_tau += np.clip((alpha - gamma) / denom, -0.5, 0.5)
                 
             est_f0 = sr / interp_tau
             if fmin <= est_f0 <= fmax:

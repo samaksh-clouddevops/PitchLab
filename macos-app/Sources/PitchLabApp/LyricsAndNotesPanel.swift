@@ -5,8 +5,6 @@ import UniformTypeIdentifiers
 import PitchLabCore
 
 struct LyricsAndNotesPanel: View {
-    let songTitle: String
-    let artist: String
     let notes: [NoteEvent]
     let techniqueMarkers: [VocalTechniqueMarker]
     let songDuration: Double
@@ -16,28 +14,8 @@ struct LyricsAndNotesPanel: View {
     let onTranscribeLocally: () async throws -> String
     let onSyncSuppliedLyrics: (String) async throws -> String
     @State private var isEditingLyrics = true
-    @State private var isSearchingLyrics = false
     @State private var isTranscribingLyrics = false
-    @State private var hasCheckedInitialEnglishLyrics = false
     @State private var lyricsSearchMessage: String?
-    @State private var lyricMatches: [LRCLIBTrack] = []
-
-    private struct LRCLIBTrack: Decodable {
-        let id: Int?
-        let name: String?
-        let trackName: String?
-        let artistName: String?
-        let duration: Double?
-        let plainLyrics: String?
-        let syncedLyrics: String?
-
-        var title: String { trackName ?? name ?? "Unknown track" }
-        var lyrics: String? {
-            let value = syncedLyrics ?? plainLyrics
-            return value?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? value : nil
-        }
-        var hasSyncedLyrics: Bool { !(syncedLyrics?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
-    }
 
     private struct LyricLine: Identifiable {
         let id: Int
@@ -118,40 +96,14 @@ struct LyricsAndNotesPanel: View {
         lyricLines.last(where: { $0.time <= currentTime })?.id
     }
 
-    private var searchURL: URL {
-        var components = URLComponents(string: "https://www.google.com/search")!
-        let query = [songTitle, artist, "lyrics"].filter { !$0.isEmpty }.joined(separator: " ")
-        components.queryItems = [URLQueryItem(name: "q", value: query)]
-        return components.url!
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Label("Words & notes", systemImage: "text.book.closed")
                     .font(.headline)
                 Spacer(minLength: 0)
-                Button {
-                    Task { await searchLyrics() }
-                } label: {
-                    if isSearchingLyrics {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Label("Find lyrics", systemImage: "magnifyingglass")
-                    }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(isSearchingLyrics)
-                .help("Search for lyrics that can sync to playback")
-                Menu {
-                    Button("Import timed lyrics (.lrc)…", systemImage: "doc.badge.plus") { importLyrics() }
-                    Link("Find lyrics online", destination: searchURL)
-                } label: {
-                    Image(systemName: "ellipsis.circle").font(.title3)
-                }
-                .menuStyle(.borderlessButton)
-                .help("Import timed lyrics or search the web")
+                Button("Import lyrics…", systemImage: "doc.badge.plus") { importLyrics() }
+                    .controlSize(.small).disabled(isTranscribingLyrics)
             }
 
             Text("Lyrics follow playback. Tap a line to jump to that moment.")
@@ -198,38 +150,14 @@ struct LyricsAndNotesPanel: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(isTranscribingLyrics || isSearchingLyrics)
+            .disabled(isTranscribingLyrics)
             .help("Use the local Whisper model to transcribe the vocal when lyrics cannot be found")
 
             if let lyricsSearchMessage {
                 Text(lyricsSearchMessage)
                     .font(.caption)
-                    .foregroundStyle(lyricMatches.isEmpty ? .secondary : .primary)
+                    .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-            }
-            if !lyricMatches.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(Array(lyricMatches.enumerated()), id: \.offset) { _, match in
-                        Button {
-                            Task { await useLyrics(match) }
-                        } label: {
-                            HStack(spacing: 8) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(match.title).font(.caption.weight(.semibold)).lineLimit(1)
-                                    Text(match.artistName ?? "Unknown artist").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                                }
-                                Spacer(minLength: 2)
-                                Text(match.hasSyncedLyrics ? "SYNCED" : "PLAIN")
-                                    .font(.system(size: 9, weight: .bold, design: .rounded))
-                                    .foregroundStyle(match.hasSyncedLyrics ? PitchLabDesign.successAction : .secondary)
-                            }
-                            .padding(7)
-                            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 7))
-                        }
-                        .buttonStyle(.plain)
-                        .help("Use lyrics from LRCLIB")
-                    }
-                }
             }
 
             if isEditingLyrics || lyricsText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -313,13 +241,6 @@ struct LyricsAndNotesPanel: View {
         .padding(12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(.background.secondary)
-        .task {
-            guard !hasCheckedInitialEnglishLyrics else { return }
-            hasCheckedInitialEnglishLyrics = true
-            if lyricsText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                await searchLyrics()
-            }
-        }
     }
 
     private func importLyrics() {
@@ -330,7 +251,6 @@ struct LyricsAndNotesPanel: View {
         panel.prompt = "Import Lyrics"
         guard panel.runModal() == .OK, let url = panel.url,
               let text = try? String(contentsOf: url, encoding: .utf8) else { return }
-        lyricMatches = []
         let containsLRCStamps = text.split(whereSeparator: \.isNewline).contains { lrcStamp(in: String($0)) != nil }
         if containsLRCStamps {
             lyricsText = text
@@ -342,69 +262,13 @@ struct LyricsAndNotesPanel: View {
     }
 
     @MainActor
-    private func searchLyrics() async {
-        isSearchingLyrics = true
-        lyricsSearchMessage = nil
-        lyricMatches = []
-        defer { isSearchingLyrics = false }
-
-        var components = URLComponents(string: "https://lrclib.net/api/search")!
-        let query = [songTitle, artist].filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.joined(separator: " ")
-        components.queryItems = [URLQueryItem(name: "q", value: query)]
-        guard let url = components.url else {
-            lyricsSearchMessage = "Could not create the lyrics search request."
-            return
-        }
-
-        do {
-            var request = URLRequest(url: url)
-            request.setValue("application/json", forHTTPHeaderField: "Accept")
-            request.setValue("PitchLab macOS lyrics lookup", forHTTPHeaderField: "User-Agent")
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode) else {
-                lyricsSearchMessage = "Lyrics search is temporarily unavailable. Try again or import an .lrc file."
-                return
-            }
-            let results = try JSONDecoder().decode([LRCLIBTrack].self, from: data)
-                .filter { $0.lyrics != nil }
-                .sorted { lhs, rhs in
-                    let leftDistance = abs((lhs.duration ?? songDuration) - songDuration)
-                    let rightDistance = abs((rhs.duration ?? songDuration) - songDuration)
-                    if leftDistance != rightDistance { return leftDistance < rightDistance }
-                    return lhs.hasSyncedLyrics && !rhs.hasSyncedLyrics
-                }
-            guard !results.isEmpty else {
-                await transcribeLocally()
-                return
-            }
-            lyricMatches = Array(results.prefix(4))
-            lyricsSearchMessage = "Choose the matching recording. PitchLab keeps those lyrics and aligns plain text to the local vocal."
-        } catch {
-            await transcribeLocally()
-        }
-    }
-
-    @MainActor
-    private func useLyrics(_ match: LRCLIBTrack) async {
-        guard let text = match.lyrics else { return }
-        lyricMatches = []
-        if match.hasSyncedLyrics {
-            lyricsText = text
-            lyricsSearchMessage = "Loaded synced lyrics from \(match.title). Displaying them in Latin characters where needed."
-            isEditingLyrics = false
-        } else {
-            await syncSuppliedLyrics(text)
-        }
-    }
-
-    @MainActor
     private func syncSuppliedLyrics(_ text: String) async {
         isTranscribingLyrics = true
         lyricsSearchMessage = "Keeping the selected lyrics and using local speech timing to align them…"
         defer { isTranscribingLyrics = false }
         do {
             lyricsText = try await onSyncSuppliedLyrics(text)
-            lyricsSearchMessage = "Internet lyrics aligned to the vocal. Their wording is preserved."
+            lyricsSearchMessage = "Imported lyrics aligned to the vocal. Their wording is preserved."
             isEditingLyrics = false
         } catch {
             lyricsText = text

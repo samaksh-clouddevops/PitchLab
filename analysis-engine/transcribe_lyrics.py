@@ -119,13 +119,16 @@ def _leading_vocal_onset(audio_path: str) -> float:
 
 
 def transcribe(audio_path: str, output_path: str, model_path: str | None = None, lyrics_input: str | None = None) -> dict:
+    cache = Path.home() / ".cache" / "whisper"
+    model_source = Path(model_path or "large-v3").expanduser()
+    if not model_source.is_file() and model_source.parent == Path("."):
+        model_source = cache / model_source.with_suffix(".pt")
+    if not model_source.is_file():
+        raise FileNotFoundError(f"Install the local Whisper checkpoint at {model_source} before transcribing.")
     import torch
     import whisper
-    cache = Path.home() / ".cache" / "whisper"
-    cache.mkdir(parents=True, exist_ok=True)
-    model_source = model_path or "large-v3"
     device = "mps" if torch.backends.mps.is_available() else "cpu"
-    model = whisper.load_model(model_source, device=device, download_root=str(cache))
+    model = whisper.load_model(str(model_source.resolve()), device=device)
     result = model.transcribe(
         audio_path,
         # For supplied lyrics, transcribe in the original language to estimate

@@ -68,7 +68,8 @@ public final class RealtimePitchTracker: @unchecked Sendable {
         analysisBuffer.withUnsafeBufferPointer { input in
             differenceScratch.withUnsafeMutableBufferPointer { scratch in
                 guard let base = input.baseAddress, let scratchBase = scratch.baseAddress else { return }
-                for tau in minPeriod...maxPeriod {
+                // Normalization below needs every lag, even outside the search range.
+                for tau in 1...maxPeriod {
                     var difference: Float = 0
                     vDSP_vsub(base.advanced(by: tau), 1, base, 1, scratchBase, 1, vDSP_Length(n))
                     vDSP_svesq(scratchBase, 1, &difference, vDSP_Length(n))
@@ -99,6 +100,25 @@ public final class RealtimePitchTracker: @unchecked Sendable {
                 bestTau = tau
             }
             if minValue > 0.40 { return (0, 0) }
+        } else {
+            // As in the offline tracker, reject a half-cycle match only when
+            // twice the lag is a substantially better local minimum.
+            let first = cmndfBuffer[bestTau]
+            let doubled = 2 * bestTau
+            let radius = max(2, doubled / 50)
+            let left = doubled - radius
+            let right = min(maxPeriod - 1, doubled + radius)
+            if first >= 0.025, left > bestTau, left <= right {
+                var longer = left
+                for lag in left...right where cmndfBuffer[lag] < cmndfBuffer[longer] {
+                    longer = lag
+                }
+                let value = cmndfBuffer[longer]
+                if value <= first * 0.4, first - value >= 0.025,
+                   value <= cmndfBuffer[longer - 1], value <= cmndfBuffer[longer + 1] {
+                    bestTau = longer
+                }
+            }
         }
         guard bestTau > 0 else { return (0, 0) }
 

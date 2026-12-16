@@ -10,7 +10,7 @@ The wizard provides an engaging, gamified, and scientifically grounded onboardin
 4. **Aerodynamic Breath Stamina & Efficiency** (Maximum Phonation Time MPT, S/Z ratio).
 5. **Pitch Matching & Intonation Baseline** (average cents deviation, onset lock time).
 
-The resulting **User Vocal Profile** is persisted locally and used dynamically throughout PitchLab to vertically zoom the Piano-Roll, automatically transpose songs into comfortable keys, and pace practice phrases to match the singer's lung capacity.
+The **User Vocal Profile** is persisted locally. It informs optional practice-key suggestions and phrase pacing. PitchLab never changes the singer’s key automatically.
 
 ---
 
@@ -203,9 +203,10 @@ Once the user profile is active, PitchLab automatically configures itself:
      `minMidi = profile.range.lowestNote.midiNote - 2`
      `maxMidi = profile.range.highestNote.midiNote + 2`
 2. **Intelligent Key Transposition**:
-   - When a song is imported or loaded, `SongAnalysis.vocal_range` is compared against `profile.tessitura`.
-   - If the song's mean pitch is +3 semitones above the user's tessitura, PitchLab alerts:
-     > *"This song peaks at A4 (above your comfortable F4). We recommend transposing down 3 semitones."*
+   - Compare both ends of `SongAnalysis.vocal_range` with the singer’s calibrated comfortable range (`profile.tessitura`). If no single shift fits both ends, explain the trade-off instead of promising a comfortable fit.
+   - Offer a starting key, not a required setting. For example, if the low notes still fit:
+     > *"This song peaks at A4. Try four semitones lower to bring the peak to F4."*
+   - Follow [guided key progression](LEARNING_MODE_IMPLEMENTATION_PLAN.md#guided-key-progression) for singer-controlled steps and vocal formant preservation.
 3. **Breath Pacing in Phrase Segmentation**:
    - Any phrase with `duration > profile.breath.mptSeconds * 0.70` is highlighted with a gentle breath reminder icon (`lungs.fill`), cautioning the singer to pace their subglottic air pressure.
 

@@ -8,12 +8,13 @@ public final class OnboardingAudioBridge: @unchecked Sendable {
     
     public init() {}
     
-    public func start() {
+    public func start() throws {
         guard !isMicActive else { return }
         audioEngine.onLivePitchDetected = { [weak self] (f0: Float, conf: Float) in
             self?.onPitchUpdate?(f0, conf)
         }
-        try? audioEngine.startLiveInputMonitoring()
+        try audioEngine.selectInputDevice(uniqueID: UserDefaults.standard.string(forKey: "pitchlab.audioInputUID"))
+        try audioEngine.startLiveInputMonitoring(channel: UserDefaults.standard.integer(forKey: "pitchlab.inputChannel"))
         isMicActive = true
     }
     
@@ -28,7 +29,8 @@ public final class OnboardingAudioBridge: @unchecked Sendable {
 public struct OnboardingWizardView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var currentStep: Int = 1
-    private let bridge = OnboardingAudioBridge()
+    @State private var bridge = OnboardingAudioBridge()
+    @State private var inputError: String?
     
     @State private var liveF0: Float = 0.0
     @State private var liveConf: Float = 0.0
@@ -46,7 +48,13 @@ public struct OnboardingWizardView: View {
     @State private var zSeconds: Double = 17.5
     
     // Step 4: Ear & Pitch Lock
-    @State private var pitchPrecisionCents: Double = 11.5
+    @State private var pitchErrors: [Double] = []
+    private var pitchPrecisionCents: Double {
+        pitchErrors.isEmpty ? 0 : pitchErrors.sorted()[pitchErrors.count / 2]
+    }
+    private var tier: String {
+        pitchPrecisionCents <= 15 ? "Advanced" : pitchPrecisionCents <= 30 ? "Intermediate" : "Beginner"
+    }
     
     // Final Result Profile
     @State private var finalProfile: UserVocalProfile?
@@ -89,7 +97,9 @@ public struct OnboardingWizardView: View {
             Divider()
             
             // Bottom Action Bar
+            if let inputError { Text(inputError).foregroundStyle(.orange) }
             HStack {
+                Button("Cancel") { dismiss() }
                 if currentStep > 1 && currentStep < 5 {
                     Button("Back") {
                         currentStep -= 1
@@ -106,6 +116,9 @@ public struct OnboardingWizardView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.purple)
+                    .disabled(inputError != nil || (currentStep == 2 && lowestHz == 0) ||
+                              (currentStep == 3 && (isHoldingBreath || mptSeconds < 1)) ||
+                              (currentStep == 4 && pitchErrors.count < 12))
                 } else {
                     Button("Finish & Apply Profile") {
                         finishAndSave()
@@ -122,7 +135,12 @@ public struct OnboardingWizardView: View {
                 DispatchQueue.main.async {
                     self.liveF0 = f0
                     self.liveConf = conf
-                    if f0 > 0 && conf > 0.85 {
+                    if self.currentStep == 4, f0 > 0, conf > 0.85, self.pitchErrors.count < 150 {
+                        let hz = Double(f0)
+                        let target = 220 * pow(2.0, log2(hz / 220).rounded())
+                        self.pitchErrors.append(abs(PitchScorer.centsDeviation(userHz: hz, refHz: target)))
+                    }
+                    if self.currentStep == 2 && f0 > 0 && conf > 0.85 {
                         self.bridge.rangeDetector.feed(f0: f0, confidence: conf)
                         let hz = Double(f0)
                         if self.lowestHz == 0 || hz < self.lowestHz {
@@ -134,10 +152,11 @@ public struct OnboardingWizardView: View {
                     }
                 }
             }
-            bridge.start()
+            do { try bridge.start() } catch { inputError = error.localizedDescription }
         }
         .onDisappear {
             bridge.stop()
+            breathTimer?.invalidate()
         }
     }
     
@@ -306,19 +325,18 @@ public struct OnboardingWizardView: View {
             Text("Step 4: Intonation Precision")
                 .font(.title2.bold())
             
-            Text("Matching pitch to reference notes allows PitchLab to configure your scoring tolerance tier.")
+            Text("Hold an A in a comfortable octave (110, 220 or 440 Hz). Use a tuning reference if needed. You can override the suggested tolerance in Settings.")
                 .font(.callout)
                 .multilineTextAlignment(.center)
                 .foregroundColor(.secondary)
                 .frame(maxWidth: 480)
             
             VStack(spacing: 8) {
-                Text(String(format: "Average Deviation: ±%.1f cents", pitchPrecisionCents))
+                Text(pitchErrors.count < 12 ? "Waiting for a steady note…" : String(format: "Median error: %.1f cents", pitchPrecisionCents))
                     .font(.title3.bold().monospacedDigit())
                     .foregroundColor(.green)
-                Text("Tolerance Tier: Intermediate (30 cents)")
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
+                if pitchErrors.count >= 12 { Text("Suggested tier: \(tier)") }
+                Button("Try again") { pitchErrors.removeAll() }
             }
             .padding()
             .background(Color(NSColor.controlBackgroundColor))
@@ -341,7 +359,7 @@ public struct OnboardingWizardView: View {
                     summaryCard(title: "Voice Classification", value: p.range.voiceClassification.rawValue, sub: "\(p.range.lowestNote.noteName) to \(p.range.highestNote.noteName)")
                     summaryCard(title: "Vocal Span", value: "\(p.range.totalSemitones) Semitones", sub: "\(p.range.octaves) Octaves")
                     summaryCard(title: "Breath Capacity (MPT)", value: String(format: "%.1f s", p.breath.mptSeconds), sub: p.breath.breathStaminaTier)
-                    summaryCard(title: "Glottal Efficiency", value: String(format: "%.2f S/Z", p.breath.szRatio), sub: "Healthy glottal closure")
+                    summaryCard(title: "Scoring tier", value: p.pitchPrecision.initialSkillTier, sub: "Based on pitch matching")
                 }
                 .frame(maxWidth: 500)
             }
@@ -371,11 +389,9 @@ public struct OnboardingWizardView: View {
         if currentStep == 1 {
             currentStep = 2
         } else if currentStep == 2 {
-            if lowestHz == 0 { lowestHz = 110.0 }
-            if highestHz == 0 { highestHz = 349.2 }
             currentStep = 3
         } else if currentStep == 3 {
-            if mptSeconds == 0 { mptSeconds = 17.5 }
+            pitchErrors.removeAll()
             currentStep = 4
         } else if currentStep == 4 {
             generateProfile()
@@ -401,8 +417,8 @@ public struct OnboardingWizardView: View {
     
     private func generateProfile() {
         let (_, tessitura) = bridge.rangeDetector.buildProfile()
-        let low = lowestHz > 0 ? lowestHz : 110.0
-        let high = highestHz > 0 ? highestHz : 349.2
+        let low = lowestHz
+        let high = highestHz
         let classification = VoiceType.classify(lowestHz: low, highestHz: high)
         
         let customRange = VocalRangeProfile(
@@ -420,15 +436,15 @@ public struct OnboardingWizardView: View {
             range: customRange,
             tessitura: tessitura,
             breath: BreathAerodynamicsProfile(
-                mptSeconds: mptSeconds > 0 ? mptSeconds : 18.0,
+                mptSeconds: mptSeconds,
                 sSeconds: sSeconds,
                 zSeconds: zSeconds,
                 szRatio: sSeconds / max(1.0, zSeconds),
-                breathStaminaTier: BreathStaminaTracker.evaluateTier(mptSeconds: mptSeconds > 0 ? mptSeconds : 18.0)
+                breathStaminaTier: BreathStaminaTracker.evaluateTier(mptSeconds: mptSeconds)
             ),
             pitchPrecision: PitchPrecisionProfile(
                 medianCentsError: pitchPrecisionCents,
-                initialSkillTier: "Intermediate"
+                initialSkillTier: tier
             ),
             hardware: HardwareCalibrationProfile(
                 ambientNoiseFloorDbfs: noiseDb,

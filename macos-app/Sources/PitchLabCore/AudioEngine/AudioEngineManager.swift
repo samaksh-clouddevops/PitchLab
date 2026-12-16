@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import AudioToolbox
+import Accelerate
 
 /// Converts the song's media clock into upcoming metronome beat events.
 public struct MetronomeBeatClock: Sendable {
@@ -45,7 +46,6 @@ public struct MetronomeBeatClock: Sendable {
 public final class AudioEngineManager: NSObject, @unchecked Sendable {
     private var engine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
-    private var pitchTracker = RealtimePitchTracker()
     private var captureEngine: AVAudioEngine?
     private var metronomeEngine: AVAudioEngine?
     private var metronomePlayer: AVAudioPlayerNode?
@@ -162,6 +162,30 @@ public final class AudioEngineManager: NSObject, @unchecked Sendable {
         metronomeEngine?.stop()
     }
 
+    /// Reuse the selected click output for a listen-only exercise. The entire
+    /// pattern is scheduled as one buffer, not triggered by UI refreshes.
+    public func previewExercise(_ exercise: CorrectiveExercise) throws -> Double {
+        let (engine, player) = try setupMetronomeEngine()
+        player.stop()
+        let format = player.outputFormat(forBus: 0)
+        let samples = exercise.reference(sampleRate: format.sampleRate)
+        guard !samples.isEmpty, !format.isInterleaved, format.channelCount > 0,
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)),
+              let channels = buffer.floatChannelData else {
+            throw NSError(domain: "PitchLabAudio", code: 3, userInfo: [NSLocalizedDescriptionKey: "Check your playback device and sample rate in Audio MIDI Setup."])
+        }
+        buffer.frameLength = buffer.frameCapacity
+        samples.withUnsafeBufferPointer { source in
+            guard let base = source.baseAddress else { return }
+            for i in 0..<Int(format.channelCount) { channels[i].update(from: base, count: source.count) }
+        }
+        if !engine.isRunning { try engine.start() }
+        player.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
+        let start = ProcessInfo.processInfo.systemUptime + 0.08
+        player.play(at: AVAudioTime(hostTime: AVAudioTime.hostTime(forSeconds: start)))
+        return start
+    }
+
     /// Schedule a short synthesized click on the audio host clock.
     public func scheduleMetronomeClick(atHostTime hostTime: UInt64, accented: Bool) {
         guard let metronomeEngine, let metronomePlayer, metronomeEngine.isRunning else { return }
@@ -181,8 +205,12 @@ public final class AudioEngineManager: NSObject, @unchecked Sendable {
         metronomePlayer.scheduleBuffer(buffer, at: AVAudioTime(hostTime: hostTime), options: [], completionHandler: nil)
     }
     
-    public func startLiveInputMonitoring() throws {
-        guard !isCaptureRunning else { return }
+    /// Channel zero selects the strongest signal. Explicit channels are one-based.
+    public func startLiveInputMonitoring(channel: Int = 0, recording: PerformanceCapture? = nil) throws {
+        guard !isCaptureRunning else {
+            if recording != nil { throw PerformanceError.interrupted }
+            return
+        }
 
         let captureEngine: AVAudioEngine
         if let existing = self.captureEngine {
@@ -196,21 +224,36 @@ public final class AudioEngineManager: NSObject, @unchecked Sendable {
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
             throw NSError(domain: "PitchLabAudio", code: 1, userInfo: [NSLocalizedDescriptionKey: "PitchLab cannot read audio from the selected microphone. Choose another input in Settings."])
         }
-        if abs(Double(pitchTracker.sampleRate) - inputFormat.sampleRate) > 1 {
-            pitchTracker = RealtimePitchTracker(sampleRate: Float(inputFormat.sampleRate), bufferSize: pitchTracker.bufferSize)
+        guard (0...Int(inputFormat.channelCount)).contains(channel), !inputFormat.isInterleaved,
+              inputFormat.commonFormat == .pcmFormatFloat32 else {
+            throw NSError(domain: "PitchLabAudio", code: 2, userInfo: [NSLocalizedDescriptionKey: "Check your input format and channel in Settings. This device has \(inputFormat.channelCount) channel(s)."])
         }
-        inputNode.installTap(onBus: 0, bufferSize: 2048, format: inputFormat) { [weak self] buffer, time in
-            guard let self = self, let channelData = buffer.floatChannelData else { return }
+        // A tap owns its tracker and callback snapshots for its entire lifetime.
+        let sampleRate = inputFormat.sampleRate
+        try recording?.prepare(sampleRate: sampleRate)
+        let tracker = RealtimePitchTracker(sampleRate: Float(sampleRate), bufferSize: max(2048, Int(sampleRate * 0.04)))
+        let detected = onLivePitchDetected
+        let timestamped = onLivePitchSampleDetected
+        inputNode.installTap(onBus: 0, bufferSize: timestamped == nil ? 2048 : 1024, format: inputFormat) { buffer, time in
+            guard let channelData = buffer.floatChannelData, buffer.frameLength > 0 else { return }
+            let callback = ProcessInfo.processInfo.systemUptime
             let frameLength = Int(buffer.frameLength)
-            let (f0, conf) = self.pitchTracker.process(samples: channelData[0], count: frameLength)
-            // The YIN estimate describes the center of the rolling analysis window,
-            // which can begin in a previous tap buffer when input chunks are small.
-            let windowCenterOffset = (Double(frameLength) - Double(self.pitchTracker.bufferSize) / 2) / inputFormat.sampleRate
-            let sampleHostTime = time.isHostTimeValid
-                ? AVAudioTime.seconds(forHostTime: time.hostTime) + windowCenterOffset
-                : ProcessInfo.processInfo.systemUptime + windowCenterOffset
-            self.onLivePitchDetected?(f0, conf)
-            self.onLivePitchSampleDetected?(f0, conf, sampleHostTime)
+            let index = channel > 0 ? channel - 1 : Self.strongestChannel(channelData, count: Int(buffer.format.channelCount), frames: frameLength)
+            let start = time.isHostTimeValid ? AVAudioTime.seconds(forHostTime: time.hostTime) : nil
+            recording?.append(channelData[index], frames: frameLength,
+                              host: start ?? callback - Double(frameLength) / sampleRate)
+            let lastCenter = PracticeCaptureTiming.windowCenter(bufferStart: start, callback: callback,
+                frames: frameLength, window: tracker.bufferSize, sampleRate: sampleRate)
+            // Core Audio can supply a larger tap than requested. Keep the practice
+            // contour dense without changing the onboarding callback cadence.
+            let chunk = timestamped == nil ? frameLength : tracker.bufferSize / 2
+            for offset in stride(from: 0, to: frameLength, by: chunk) {
+                let count = min(chunk, frameLength - offset)
+                let (f0, conf) = tracker.process(samples: channelData[index].advanced(by: offset), count: count)
+                let remaining = frameLength - offset - count
+                if remaining == 0 { detected?(f0, conf) }
+                timestamped?(f0, conf, lastCenter - Double(remaining) / sampleRate)
+            }
         }
         
         do {
@@ -227,6 +270,18 @@ public final class AudioEngineManager: NSObject, @unchecked Sendable {
                 userInfo: [NSLocalizedDescriptionKey: "PitchLab could not start the selected microphone. Check Microphone access in System Settings and choose an available input device in PitchLab Settings. (Core Audio \(code))"]
             )
         }
+    }
+
+    static func strongestChannel(_ data: UnsafePointer<UnsafeMutablePointer<Float>>, count: Int, frames: Int) -> Int {
+        guard count > 1 else { return 0 }
+        var best = 0
+        var peak: Float = 0
+        for index in 0..<count {
+            var energy: Float = 0
+            vDSP_svesq(data[index], 1, &energy, vDSP_Length(frames))
+            if energy > peak { best = index; peak = energy }
+        }
+        return best
     }
 
     public func selectInputDevice(uniqueID: String?) throws {

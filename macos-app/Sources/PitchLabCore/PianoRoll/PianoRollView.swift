@@ -12,8 +12,8 @@ public struct PianoRollView: View {
     public let viewportStart: Double?
     public var onSeek: (Double) -> Void
 
-    private var minMidi: Int { midiBounds.lowerBound }
-    private var maxMidi: Int { midiBounds.upperBound }
+    private let minMidi: Int
+    private let maxMidi: Int
     private let keyboardWidth: CGFloat = 54
     private let rulerHeight: CGFloat = 26
 
@@ -35,6 +35,10 @@ public struct PianoRollView: View {
         self.visibleDuration = max(0.1, visibleDuration)
         self.viewportStart = viewportStart
         self.onSeek = onSeek
+        // Compute these once per view update, not for every point in each Canvas.
+        let bounds = Self.midiBounds(notes: notes, liveUserContour: liveUserContour)
+        self.minMidi = bounds.lowerBound
+        self.maxMidi = bounds.upperBound
     }
 
     public var body: some View {
@@ -54,6 +58,7 @@ public struct PianoRollView: View {
                         drawReferenceContour(size: geometry.size)
                         drawLiveUserContour(size: geometry.size)
                         playhead(size: geometry.size)
+                            .transaction { $0.animation = nil }
                         if !liveUserContour.isEmpty {
                             livePitchLegend
                                 .padding(8)
@@ -84,7 +89,7 @@ public struct PianoRollView: View {
 
     private var windowStart: Double { viewportStart ?? max(0, currentTime - visibleDuration * 0.3) }
 
-    private var midiBounds: ClosedRange<Int> {
+    private static func midiBounds(notes: [NoteEvent], liveUserContour: [(time: Double, f0: Double)]) -> ClosedRange<Int> {
         let targets = notes.map { Double($0.midi_note) }
         let live = liveUserContour.compactMap { point -> Double? in
             guard point.f0 > 0 else { return nil }
@@ -196,8 +201,9 @@ public struct PianoRollView: View {
                 let y = midiToY(midi: Double(note.midi_note), height: canvasSize.height)
                 let rect = CGRect(x: x + 1, y: y + rowHeight * 0.12, width: max(2, width - 2), height: rowHeight * 0.76)
                 let shape = Path(roundedRect: rect, cornerRadius: min(4, rowHeight * 0.2))
-                context.fill(shape, with: .color(Color.accentColor.opacity(0.24)))
-                context.stroke(shape, with: .color(Color.accentColor.opacity(0.62)), lineWidth: 0.8)
+                let active = currentTime >= note.start_time && currentTime < note.end_time
+                context.fill(shape, with: .color(Color.accentColor.opacity(active ? 0.42 : 0.24)))
+                context.stroke(shape, with: .color(Color.accentColor.opacity(active ? 1 : 0.62)), lineWidth: active ? 2 : 0.8)
                 if rect.width > 14 {
                     let labelSize = min(9, max(6, rect.width * 0.30))
                     context.draw(Text(note.note_name).font(.system(size: labelSize, weight: .semibold)).foregroundColor(Color.primary.opacity(0.9)), at: CGPoint(x: rect.midX, y: rect.midY), anchor: .center)
@@ -245,12 +251,15 @@ public struct PianoRollView: View {
             var path = Path()
             var started = false
             var previousTime: Double?
-            for point in pitchContour {
-                guard point.t >= windowStart, point.t <= windowStart + visibleDuration else {
-                    started = false
-                    previousTime = nil
-                    continue
-                }
+            // Contour timestamps are sorted, even across silent gaps. Skip the
+            // preceding song instead of scanning it on every display tick.
+            var low = 0, high = pitchContour.count
+            while low < high {
+                let mid = (low + high) / 2
+                if pitchContour[mid].t < windowStart { low = mid + 1 } else { high = mid }
+            }
+            for point in pitchContour[low...] {
+                if point.t > windowStart + visibleDuration { break }
                 let midi = point.f0 > 0 ? 69 + 12 * log2(point.f0 / 440) : -1
                 guard point.f0 > 0, point.c >= 0.3, (Double(minMidi)...Double(maxMidi)).contains(midi) else {
                     started = false
@@ -282,7 +291,7 @@ public struct PianoRollView: View {
                 }
                 let x = timeToX(time: point.time, width: canvasSize.width)
                 let y = midiToY(midi: midi, height: canvasSize.height)
-                if let previousTime, point.time - previousTime > 0.08 { started = false }
+                if let previousTime, point.time < previousTime || point.time - previousTime > 0.08 { started = false }
                 if !started { path.move(to: CGPoint(x: x, y: y)); started = true }
                 else { path.addLine(to: CGPoint(x: x, y: y)) }
                 previousTime = point.time
@@ -293,6 +302,7 @@ public struct PianoRollView: View {
             // A live point makes the user's current pitch visible even when it
             // closely follows and overlaps the original vocal contour.
             if let point = liveUserContour.last,
+               abs(currentTime - point.time) <= 0.18,
                point.time >= windowStart, point.time <= windowStart + visibleDuration {
                 let midi = 69 + 12 * log2(point.f0 / 440)
                 if (Double(minMidi)...Double(maxMidi)).contains(midi) {

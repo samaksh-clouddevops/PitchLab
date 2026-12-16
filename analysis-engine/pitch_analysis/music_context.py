@@ -9,7 +9,15 @@ _PITCH_NAMES = ("C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B
 
 def _downsample(audio: np.ndarray, source_sr: int, target_sr: int = 11025) -> tuple[np.ndarray, int]:
     step = max(1, round(source_sr / target_sr))
-    return np.asarray(audio[::step], dtype=np.float32), source_sr // step
+    signal = np.asarray(audio, dtype=np.float32)
+    if step == 1 or not signal.size:
+        return signal, source_sr
+    # Symmetric low-pass before decimation, with no shift in beat timestamps.
+    radius = 12 * step
+    taps = np.sinc(0.85 * np.arange(-radius, radius + 1) / step) * np.hanning(2 * radius + 1)
+    kernel = (taps / taps.sum()).astype(np.float32)
+    filtered = np.convolve(np.pad(signal, radius), kernel, mode="valid")
+    return filtered[::step], source_sr // step
 
 
 def _onset_envelope(audio: np.ndarray, sample_rate: int) -> tuple[np.ndarray, float]:
@@ -85,11 +93,14 @@ def estimate_key(audio: np.ndarray, sample_rate: int) -> str:
     windows = np.lib.stride_tricks.sliding_window_view(signal, frame)[::hop]
     spectrum = np.abs(np.fft.rfft(windows * np.hanning(frame), axis=1))
     frequencies = np.fft.rfftfreq(frame, 1 / sr)
-    valid = frequencies >= 30
+    valid = (frequencies >= 55) & (frequencies <= 2000)
     midi = np.rint(69 + 12 * np.log2(np.maximum(frequencies[valid], 1e-6) / 440)).astype(int)
     chroma = np.zeros(12, dtype=np.float64)
     energy = spectrum[:, valid]
-    np.add.at(chroma, midi % 12, np.mean(energy, axis=0))
+    # Suppress broadband noise and reduce the weight of upper harmonics.
+    magnitude = np.mean(energy, axis=0)
+    tonal = np.maximum(magnitude - np.median(magnitude), 0)
+    np.add.at(chroma, midi % 12, tonal / np.sqrt(frequencies[valid] / 440))
     if np.max(chroma) <= 1e-8:
         return "Unknown"
     chroma /= max(np.linalg.norm(chroma), 1e-12)
@@ -103,6 +114,7 @@ def estimate_key(audio: np.ndarray, sample_rate: int) -> str:
 
 
 def estimate_music_context(audio: np.ndarray, sample_rate: int) -> dict:
+    audio, sample_rate = _downsample(audio, sample_rate)
     bpm = estimate_tempo(audio, sample_rate)
     alternate = round(bpm / 2, 1) if bpm > 100 else (round(bpm * 2, 1) if bpm > 0 else 0.0)
     beat_bpm = min(bpm, alternate) if bpm > 0 and alternate > 0 else bpm
