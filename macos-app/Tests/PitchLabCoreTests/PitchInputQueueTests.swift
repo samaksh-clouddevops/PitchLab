@@ -33,6 +33,10 @@ struct PitchInputQueueTests {
         await input.flush()
         #expect(results.samples.map { $0.1 } == [1, 2, 4, 5])
         #expect(results.gaps == [false, false, true, false])
+        let stats = await input.statistics()
+        #expect(stats.wait.count == 4)
+        #expect(stats.dropped == 1)
+        #expect(stats.wait.stats != nil)
     }
 
     @Test("Uneven tap blocks retain every hop, window center, and onset at both device rates")

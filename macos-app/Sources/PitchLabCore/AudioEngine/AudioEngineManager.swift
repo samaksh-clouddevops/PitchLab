@@ -303,6 +303,10 @@ public final class AudioEngineManager: NSObject, @unchecked Sendable {
         await pitchInput?.flush()
     }
 
+    @MainActor package func pitchStatistics() async -> (wait: TimingWindow, dropped: Int)? {
+        await pitchInput?.statistics()
+    }
+
     public func stop() {
         if isCaptureRunning, let captureEngine {
             captureEngine.inputNode.removeTap(onBus: 0)

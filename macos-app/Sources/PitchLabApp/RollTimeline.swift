@@ -5,21 +5,22 @@ import PitchLabCore
 /// samples the high-frequency clock; transport controls keep their existing cadence.
 struct RollTimeline<Content: View>: View {
     let active: Bool
+    var diagnostics: PracticeDiagnostics? = nil
     @ViewBuilder var content: () -> Content
+    @AppStorage(PracticePerformance.preference) private var profile = PracticePerformance.maximum
     @StateObject private var meter = RollFrameMeter()
 
     var body: some View {
-        TimelineView(.animation(paused: !active)) { tick in
-            if meter.enabled {
-                content().onChange(of: tick.date) { _, _ in
-                    if active { meter.tick() }
-                }
-            } else {
-                content()
+        TimelineView(.animation(minimumInterval: profile.minimumInterval, paused: !active)) { tick in
+            content().onChange(of: tick.date) { _, _ in
+                guard active else { return }
+                if meter.enabled { meter.tick() }
+                diagnostics?.tick()
             }
         }
-        .onChange(of: active) { _, _ in meter.reset() }
-        .onDisappear { meter.reset() }
+        .onChange(of: active) { _, _ in meter.reset(); diagnostics?.breakFrameSequence() }
+        .onChange(of: profile) { _, _ in meter.reset(); diagnostics?.reset() }
+        .onDisappear { meter.reset(); diagnostics?.breakFrameSequence() }
     }
 }
 
@@ -91,11 +92,13 @@ struct PracticeRoll: View {
             if recent.count > 12 { recent.removeFirst() }
         }
 
-        func preload() async {
+        func preload(_ profile: PracticePerformance) async {
             guard let index = song.phrases.firstIndex(where: { $0.id == key.phrases.first }) else { return }
             let url = URL(fileURLWithPath: song.vocal_stem)
-            for i in [index, index + 1, index - 1] where song.phrases.indices.contains(i) {
+            for offset in profile.preloadOffsets {
                 guard !Task.isCancelled else { return }
+                let i = index + offset
+                guard song.phrases.indices.contains(i) else { continue }
                 let phrase = song.phrases[i]
                 if i != index, groupSize > 0 {
                     let group = Array(song.phrases[i..<min(song.phrases.count, i + groupSize)])
@@ -122,6 +125,8 @@ struct PracticeRoll: View {
     }
 
     @StateObject private var selection: Selection
+    @AppStorage(PracticePerformance.preference) private var profile = PracticePerformance.maximum
+    let diagnostics: PracticeDiagnostics?
     @ObservedObject var playback: PracticePlaybackController
     let trace: () -> PianoRollTrace
     let duration: Double
@@ -129,10 +134,11 @@ struct PracticeRoll: View {
     let seek: (Double) -> Void
 
     init(song: SongAnalysis, revision: UUID, phrases: [PracticePhrase], groupSize: Int, octaves: Bool,
-         playback: PracticePlaybackController, trace: @escaping () -> PianoRollTrace,
+         playback: PracticePlaybackController, diagnostics: PracticeDiagnostics?, trace: @escaping () -> PianoRollTrace,
          duration: Double, start: Double?, seek: @escaping (Double) -> Void) {
         _selection = StateObject(wrappedValue: Selection(song, revision, phrases, groupSize, octaves, start.map { $0...($0 + duration) }))
         self.playback = playback
+        self.diagnostics = diagnostics
         self.trace = trace
         self.duration = duration
         self.start = start
@@ -140,10 +146,10 @@ struct PracticeRoll: View {
     }
 
     var body: some View {
-        RollTimeline(active: playback.isPlaying) {
+        RollTimeline(active: playback.isPlaying, diagnostics: diagnostics) {
             PianoRollView(layout: selection.layout, trace: trace(), currentTime: playback.displayTime(),
                           visibleDuration: duration, viewportStart: start, onSeek: seek)
         }
-        .task(priority: .utility) { await selection.preload() }
+        .task(id: profile, priority: .utility) { await selection.preload(profile) }
     }
 }

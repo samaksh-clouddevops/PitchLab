@@ -173,18 +173,20 @@ private struct PerformanceReportView: View {
     let isLatest: Bool
     let compare: (PracticeSession) -> Void
     let practice: (Int) -> Void
-    @State private var showingExpression = false
+    private enum Tab: String, CaseIterable { case score = "Score and notes", waves = "Compare voices", expression = "Expression" }
+    @State private var tab = Tab.score
     @State private var expression: PerformanceExpression?
     @State private var retests: [TechniqueRetest] = []
     @State private var studio: PerformanceExpression.Phrase?
     @State private var returnPhrase: Int?
 
     var body: some View {
-        Picker("Review", selection: $showingExpression) {
-            Text("Score and notes").tag(false)
-            Text("Expression").tag(true)
+        Picker("Review", selection: $tab) {
+            ForEach(Tab.allCases, id: \.self) { Text($0.rawValue).tag($0) }
         }.pickerStyle(.segmented).labelsHidden()
-        if showingExpression {
+        if tab == .waves {
+            VoiceComparison(song: song, assets: assets, take: take, previous: report.previous, playback: playback)
+        } else if tab == .expression {
             if let expression {
                 ExpressionReviewView(report: expression, retests: retests, play: { time in
                     playback.play(range: 0...playback.duration, from: time)

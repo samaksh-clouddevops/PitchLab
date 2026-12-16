@@ -8,6 +8,14 @@ package final class VocalPreview: @unchecked Sendable {
         let range: ClosedRange<Double>
     }
     private static let clips = PracticeAssetCache<Key, VocalPreview>(limit: 96 * 1024 * 1024)
+    package static func apply(_ profile: PracticePerformance) async {
+        await clips.resize(to: profile.previewBytes)
+    }
+
+    package static func statistics() async -> (used: Int, limit: Int, entries: Int, hits: Int, loads: Int) {
+        await clips.snapshot
+    }
+
     let pcm: AVAudioPCMBuffer
     private let startFrame: Int64
     private init(_ pcm: AVAudioPCMBuffer, start: Int64) {

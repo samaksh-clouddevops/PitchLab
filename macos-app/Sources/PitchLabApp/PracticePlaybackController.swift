@@ -40,6 +40,7 @@ final class PracticePlaybackController: ObservableObject {
     private var timeObserver: Any?
     private var loopRange: ClosedRange<Double>?
     private var repeatsPhrase = false
+    private var stepSpeed = false
     private var loadedStemKey: [StemVersion?]?
     private static var stems: [(StemVersion, AVURLAsset)] = []
     private var loadID = UUID()
@@ -286,10 +287,12 @@ final class PracticePlaybackController: ObservableObject {
         notePlayer = nil
     }
 
-    func play(range: ClosedRange<Double>, repeats: Bool = false, from position: Double? = nil) {
+    func play(range: ClosedRange<Double>, repeats: Bool = false, from position: Double? = nil,
+              stepSpeed: Bool = false) {
         guard player.currentItem != nil else { return }
         loopRange = range
         repeatsPhrase = repeats
+        self.stepSpeed = stepSpeed
         let start = position ?? currentTime
         let end = duration > 0 ? min(duration, range.upperBound) : range.upperBound
         seek(to: start >= range.lowerBound && start < end ? start : range.lowerBound, play: true)
@@ -419,6 +422,7 @@ final class PracticePlaybackController: ObservableObject {
         guard let loopRange else { return }
         completedPasses += 1
         if repeatsPhrase {
+            if stepSpeed { rate = GuidedLoop.nextSpeed(rate) }
             seek(to: loopRange.lowerBound, play: true)
         } else {
             pause()

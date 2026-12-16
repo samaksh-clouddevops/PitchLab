@@ -9,6 +9,7 @@ final class PitchInputQueue: @unchecked Sendable {
         let samples: UnsafeMutablePointer<Float>
         var frames = 0
         var start = 0.0
+        var submitted: UInt64 = 0
         var gap = false
         init(_ capacity: Int) { samples = .allocate(capacity: capacity) }
         deinit { samples.deallocate() }
@@ -16,6 +17,9 @@ final class PitchInputQueue: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "PitchLab.livePitch", qos: .userInteractive)
     private let wake: DispatchSourceUserDataAdd
+    private let rejections: DispatchSourceUserDataAdd
+    private var dropped = 0
+    private var queueWait = TimingWindow()
     private let free: DispatchSemaphore
     private let ready = DispatchSemaphore(value: 0)
     private let slots: [Slot]
@@ -32,12 +36,19 @@ final class PitchInputQueue: @unchecked Sendable {
         slots = (0..<depth).map { _ in Slot(capacity) }
         free = DispatchSemaphore(value: depth)
         wake = DispatchSource.makeUserDataAddSource(queue: queue)
+        rejections = DispatchSource.makeUserDataAddSource(queue: queue)
+        rejections.setEventHandler { [weak self] in
+            guard let self else { return }
+            dropped += Int(rejections.data)
+        }
+        rejections.resume()
         wake.setEventHandler { [weak self] in self?.drain() }
         wake.resume()
     }
 
     deinit {
         wake.cancel()
+        rejections.cancel()
         // On cancellation, return unused reservations without delivering old samples.
         while ready.wait(timeout: .now()) == .success { free.signal() }
     }
@@ -72,12 +83,14 @@ final class PitchInputQueue: @unchecked Sendable {
     func submit(_ input: UnsafePointer<Float>, frames: Int, start: Double) -> Bool {
         guard frames > 0, frames <= capacity, start.isFinite, free.wait(timeout: .now()) == .success else {
             gap = true
+            rejections.add(data: 1)
             return false
         }
         let slot = slots[write]
         slot.samples.update(from: input, count: frames)
         slot.frames = frames
         slot.start = start
+        slot.submitted = DispatchTime.now().uptimeNanoseconds
         slot.gap = gap
         gap = false
         write = (write + 1) % slots.count
@@ -91,9 +104,17 @@ final class PitchInputQueue: @unchecked Sendable {
         for _ in slots.indices {
             guard ready.wait(timeout: .now()) == .success else { return }
             let slot = slots[read]
+            queueWait.record(Double(DispatchTime.now().uptimeNanoseconds - slot.submitted) / 1e9)
             analyze(UnsafePointer(slot.samples), slot.frames, slot.start, slot.gap)
             read = (read + 1) % slots.count
             free.signal()
+        }
+    }
+
+    /// Read consumer-owned counters without locking the tap or sorting on the DSP queue.
+    func statistics() async -> (wait: TimingWindow, dropped: Int) {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in continuation.resume(returning: (queueWait, dropped)) }
         }
     }
 

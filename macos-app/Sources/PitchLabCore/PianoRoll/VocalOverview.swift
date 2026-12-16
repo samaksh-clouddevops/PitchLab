@@ -37,7 +37,9 @@ public struct VocalOverview: Sendable {
     #if canImport(AVFoundation)
     private static let cache = PracticeAssetCache<StemVersion, VocalOverview>(limit: 48)
 
-    public static func read(_ path: String) async throws -> VocalOverview {
+    public static func read(_ path: String, cacheResult: Bool = true) async throws -> VocalOverview {
+        // A private microphone recording should not outlive its review sheet.
+        if !cacheResult { return try await decode(path) }
         let key = try StemVersion(path)
         return try await cache.value(for: key) { try await decode(path) }
     }
@@ -46,7 +48,7 @@ public struct VocalOverview: Sendable {
         let file = try AVAudioFile(forReading: URL(fileURLWithPath: path), commonFormat: .pcmFormatFloat32, interleaved: false)
         let format = file.processingFormat
         guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 32768) else { throw CocoaError(.fileReadUnknown) }
-        var result = VocalOverview(frames: Int(file.length))
+        var result = VocalOverview(frames: Int(file.length), columns: 12288)
         while file.framePosition < file.length {
             try Task.checkCancellation()
             let start = Int(file.framePosition)
