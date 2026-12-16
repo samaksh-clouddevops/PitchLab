@@ -5,7 +5,18 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from pitch_analysis.music_context import estimate_music_context, estimate_beat_offset, _downsample
+from pitch_analysis.music_context import estimate_music_context, estimate_beat_offset, _downsample, _tempo
+
+
+def test_bounded_tempo_matches_full_correlation_without_changing_onsets():
+    flux = np.random.default_rng(27).uniform(0, 0.1, 1200)
+    flux[4::23] += 1
+    centered = flux - flux.mean()
+    full = np.correlate(centered, centered, mode='full')[len(flux)-1:]
+    lag = 15 + np.argmax(full[15:51])
+    original = flux.copy()
+    assert _tempo(flux, 0.02) == round(3000 / lag, 1)
+    np.testing.assert_array_equal(flux, original)
 
 
 def test_decimation_rejects_aliases_without_moving_the_signal():

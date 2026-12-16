@@ -51,6 +51,23 @@ def test_low_and_high_harmonic_tones(sr, hz):
     assert np.min(confidence) > 0.98
 
 
+@pytest.mark.parametrize("sr", [16000, 44100, 48000, 96000])
+def test_batched_frames_match_individual_windows(sr):
+    n, hop = max(2048, round(sr * 0.04)), sr // 100
+    t = np.arange(n + 38 * hop) / sr
+    phase = 2 * np.pi * (130 * t + 50 * t**2)
+    audio = 0.09 * np.sin(phase) + 0.5 * np.sin(2 * phase)
+    audio[:n + 3 * hop] = 0
+    audio[27 * hop:] = np.random.default_rng(12).normal(0, 0.1, len(audio) - 27 * hop)
+    times, pitches, confidence = fast_yin(audio, sr, n, hop)
+    np.testing.assert_allclose(times, (np.arange(39) * hop + n / 2) / sr)
+    assert not pitches[:4].any() and not pitches[-5:].any()
+    assert np.all(pitches[10:22] > 0)
+    for i in range(len(times)):
+        _, hz, score = fast_yin(audio[i * hop:i * hop + n], sr, n, hop)
+        assert (pitches[i], confidence[i]) == (hz[0], score[0])
+
+
 if __name__ == "__main__":
     import numpy as np
     test_fast_yin()

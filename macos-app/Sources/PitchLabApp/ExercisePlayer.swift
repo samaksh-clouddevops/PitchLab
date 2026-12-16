@@ -29,7 +29,8 @@ extension TechniqueDrill: ExercisePlan {
 final class ExercisePlayer<Plan: ExercisePlan>: ObservableObject {
     @Published private(set) var exercise: Plan
     private(set) var frames: [TechniqueFrame] = []
-    @Published private(set) var contour: [(time: Double, f0: Double)] = []
+    private(set) var trace = PianoRollTrace()
+    private(set) var layout: PianoRollLayout
     @Published private(set) var message: String?
     @Published private(set) var start: Double?
     private(set) var listening = false
@@ -38,14 +39,17 @@ final class ExercisePlayer<Plan: ExercisePlan>: ObservableObject {
     private var completion: Task<Void, Never>?
     private var guidance = LivePitchGuidance()
 
-    init(exercise: Plan) { self.exercise = exercise }
+    init(exercise: Plan) {
+        self.exercise = exercise
+        layout = PianoRollLayout(notes: exercise.notes)
+    }
 
     func begin(practice: Bool) {
         guard start == nil, !practice || !exercise.complete else { return }
         let current = UUID()
         ticket = current
         frames.removeAll(keepingCapacity: true)
-        contour.removeAll(keepingCapacity: true)
+        trace = PianoRollTrace()
         message = nil
         guidance = LivePitchGuidance()
         let defaults = UserDefaults.standard
@@ -68,9 +72,9 @@ final class ExercisePlayer<Plan: ExercisePlan>: ObservableObject {
                                                          rate: 1, startedAt: start, end: duration) else { return }
                         self.frames.append(TechniqueFrame(time: time, hz: Double(hz), power: Double(power),
                                                           confidence: Double(confidence)))
-                        self.contour.append((time, Double(hz)))
                         let cue = PitchScorer.guidance(at: time, userHz: Double(hz), notes: notes,
                                                        reference: [], tolerance: self.exercise.level, matchOctaves: false)
+                        self.trace.append(time: time, hz: Double(hz), cue: cue, level: self.exercise.level)
                         self.guidance.observe(cue, at: sample)
                     }
                 }
@@ -93,15 +97,18 @@ final class ExercisePlayer<Plan: ExercisePlan>: ObservableObject {
         completion = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(delay)) } catch { return }
             guard let self, ticket == current else { return }
+            if practice { await audio.flushPitch() }
+            guard ticket == current, !Task.isCancelled else { return }
             stop()
             guard practice else { return }
             if !exercise.finish(frames) {
                 message = "Not counted. Check the mic and sustain each bar, including its start and end."
             } else if duration != exercise.duration {
                 // The previous trace no longer shares this roll's time axis.
-                contour.removeAll()
+                trace = PianoRollTrace()
                 frames.removeAll()
             }
+            layout = PianoRollLayout(notes: exercise.notes)
         }
     }
 
@@ -119,7 +126,8 @@ final class ExercisePlayer<Plan: ExercisePlan>: ObservableObject {
     func retry() {
         guard start == nil else { return }
         exercise.retryLast()
-        contour.removeAll()
+        layout = PianoRollLayout(notes: exercise.notes)
+        trace = PianoRollTrace()
         frames.removeAll()
         message = nil
     }

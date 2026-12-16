@@ -66,7 +66,8 @@ final class LiveVoiceGate: @unchecked Sendable {
         pending.removeAll(keepingCapacity: true)
     }
 
-    private func reset() {
+    /// A lost input block breaks the onset, not the calibrated room floor.
+    func reset() {
         open = false
         last = nil
         pending.removeAll(keepingCapacity: true)

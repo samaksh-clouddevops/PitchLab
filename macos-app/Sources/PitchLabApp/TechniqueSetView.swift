@@ -25,11 +25,11 @@ struct TechniqueSetView: View {
             Text("±\(Int(drill.level.rawValue))¢ · \(drill.repetitions.count)/3")
         }
         Text(drill.prompt)
-        TimelineView(.animation(minimumInterval: 1.0 / 60, paused: !active)) { _ in
+        RollTimeline(active: active) {
             let now = ProcessInfo.processInfo.systemUptime
             let time = player.start.map { min(drill.duration, max(0, now - $0)) } ?? 0
             VStack(alignment: .leading, spacing: 4) {
-                PianoRollView(notes: drill.notes, pitchContour: [], liveUserContour: player.contour,
+                PianoRollView(layout: player.layout, trace: player.trace,
                               currentTime: time, visibleDuration: drill.duration, viewportStart: 0)
                     .frame(height: 154).allowsHitTesting(false)
                 RelativeLevelTrace(frames: player.frames, drill: drill)

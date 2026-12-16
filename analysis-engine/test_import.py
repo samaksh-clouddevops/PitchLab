@@ -1,5 +1,7 @@
 import json
 import subprocess
+import sys
+from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
@@ -8,6 +10,75 @@ import soundfile as sf
 
 from cli import analyze_song
 from vocal_separation.hdemucs import separate_with_hdemucs
+
+
+def test_worker_survives_failure_and_keeps_songs_independent(tmp_path):
+    source = tmp_path / "mélodie test.wav"
+    sf.write(source, 0.4 * np.sin(2 * np.pi * 330 * np.arange(44100) / 44100), 44100)
+    silence = tmp_path / "quiet.wav"
+    sf.write(silence, np.zeros(44100), 44100)
+    requests = []
+    for i, path in enumerate([source, tmp_path / "missing.wav", silence]):
+        args = ["--audio", str(path), "--outdir", str(tmp_path / str(i)), "--mode", "isolated_vocal"]
+        requests.append(json.dumps({"id": str(i), "arguments": args}))
+    result = subprocess.run([sys.executable, str(Path(__file__).with_name('cli.py')), '--worker'],
+                            input='\n'.join(requests) + '\n', capture_output=True, text=True, timeout=30, check=True)
+    ready, first, error, last = map(json.loads, result.stdout.splitlines())
+    assert ready == {"type": "ready"}
+    assert [reply['id'] for reply in (first, error, last)] == ['0', '1', '2']
+    assert [reply['type'] for reply in (first, error, last)] == ['complete', 'error', 'complete']
+    assert result.stderr.count('"stage": "complete"') == 2
+    assert json.loads(Path(first['analysis_path']).read_text())['notes'][0]['frequency_hz'] == pytest.approx(330, abs=0.1)
+    assert not json.loads(Path(last['analysis_path']).read_text())['pitch_contour']
+
+
+def test_worker_reuses_identical_audio_but_not_edited_stems_or_different_settings(tmp_path, capsys):
+    source = tmp_path / 'source.wav'
+    renamed = tmp_path / 'renamed.wav'
+    sf.write(source, 0.4 * np.sin(2 * np.pi * 220 * np.arange(44100) / 44100), 44100)
+    renamed.write_bytes(source.read_bytes())
+    cache = OrderedDict()
+
+    def run(index, path=renamed, mode='isolated_vocal', limit=12, reused=False):
+        folder = tmp_path / str(index)
+        result = analyze_song(str(path), str(folder), mode, limit, cache=cache)
+        messages = capsys.readouterr().err
+        assert ('"stage": "reuse"' in messages) == reused
+        assert ('"stage": "pitch"' in messages) != reused
+        assert result['audio_path'] == str(path)
+        for field in ('vocal_stem', 'instrumental_stem', 'original_mix_path'):
+            assert Path(result[field]).parent == folder and Path(result[field]).is_file()
+        return result
+
+    first = run(1, source)
+    copy = run(2, reused=True)
+    assert copy['pitch_contour'] == first['pitch_contour']
+    assert not Path(first['vocal_stem']).samefile(copy['vocal_stem'])
+    Path(copy['vocal_stem']).write_bytes(b'changed')
+    assert run(3)['notes'] == first['notes']
+    run(4, limit=6)
+    run(5, mode='center_cancel')
+    sf.write(renamed, np.zeros(44100), 44100)
+    assert not run(6)['pitch_contour']
+
+
+def test_demucs_reduction_matches_separate_source_overlap_add():
+    torch = pytest.importorskip('torch')
+    from vocal_separation.hdemucs import _stem_pair
+    sources = ['other', 'vocals', 'drums', 'bass']
+    original = torch.zeros(4, 2, 150)
+    pair = torch.zeros(2, 2, 150)
+    weights = torch.zeros(150)
+    for start in (0, 50):
+        samples = torch.sin(torch.arange(800).float().view(4, 2, 100) * 0.05 + start)
+        window = torch.linspace(0.2, 1, 100)
+        original[:, :, start:start+100] += samples * window
+        pair[:, :, start:start+100].addcmul_(_stem_pair(samples, sources), window)
+        weights[start:start+100] += window
+    original = original / weights * 0.2 + 0.03
+    pair = pair / weights * 0.2
+    torch.testing.assert_close(pair[0] + 0.03, original[1])
+    torch.testing.assert_close(pair[1] + 0.09, original[[2, 3, 0]].sum(dim=0))
 
 
 def test_silent_song_has_decodable_phrase(tmp_path):

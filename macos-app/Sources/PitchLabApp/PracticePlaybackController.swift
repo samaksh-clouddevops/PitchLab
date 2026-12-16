@@ -16,6 +16,7 @@ final class PracticePlaybackController: ObservableObject {
     @Published var rate: Double = 1
 
     var captureTiming: PracticeCaptureTiming?
+    weak var practiceInput: AudioEngineManager?
     var performanceTick: ((_ host: Double, _ media: Double) -> Void)?
     var playbackFailed: Bool { player.currentItem?.status == .failed || player.status == .failed }
     private var startedAt = Double.infinity
@@ -33,11 +34,28 @@ final class PracticePlaybackController: ObservableObject {
 
     private let player = AVPlayer()
     private var notePlayer: AVPlayer?
+    private let previewPlayer = VocalPreviewPlayer()
+    private var previewTask: Task<Void, Never>?
     private var previewID: UUID?
     private var timeObserver: Any?
     private var loopRange: ClosedRange<Double>?
     private var repeatsPhrase = false
-    private var loadedStemKey: String?
+    private var loadedStemKey: [StemVersion?]?
+    private static var stems: [(StemVersion, AVURLAsset)] = []
+    private var loadID = UUID()
+
+    // Keep AVFoundation's loaded tracks/durations, not a mutable mix or player item.
+    private static func asset(_ url: URL, version: StemVersion) -> AVURLAsset {
+        if let index = stems.firstIndex(where: { $0.0 == version }) {
+            let hit = stems.remove(at: index)
+            stems.append(hit)
+            return hit.1
+        }
+        let asset = AVURLAsset(url: url)
+        stems.append((version, asset))
+        if stems.count > 18 { stems.removeFirst() }
+        return asset
+    }
     private var vocalTrack: AVMutableCompositionTrack?
     private var instrumentalTrack: AVMutableCompositionTrack?
     private var mixTrack: AVMutableCompositionTrack?
@@ -60,7 +78,9 @@ final class PracticePlaybackController: ObservableObject {
     }
 
     func load(url: URL) {
+        loadID = UUID()
         guard loadedURL != url || loadedStemKey != nil else { return }
+        stopNotePreview()
         cancelCompletion()
         player.pause()
         clock.reset()
@@ -83,14 +103,20 @@ final class PracticePlaybackController: ObservableObject {
               instrumentalEnabled: Bool, recordingURL: URL? = nil) async throws {
         self.vocalsEnabled = vocalsEnabled
         self.instrumentalEnabled = instrumentalEnabled
-        let key = [vocalURL.path, instrumentalURL.path, originalURL?.path ?? "", recordingURL?.path ?? ""].joined(separator: "|")
+        let request = UUID()
+        loadID = request
+        let voice = try StemVersion(vocalURL.path)
+        let backing = try StemVersion(instrumentalURL.path)
+        let original = try originalURL.map { try StemVersion($0.path) }
+        let key = [voice, backing, original, try recordingURL.map { try StemVersion($0.path) }]
         if loadedStemKey == key {
             setStemPlayback(vocalsEnabled: vocalsEnabled, instrumentalEnabled: instrumentalEnabled)
             return
         }
 
-        let vocalAsset = AVURLAsset(url: vocalURL)
-        let instrumentalAsset = AVURLAsset(url: instrumentalURL)
+        stopNotePreview()
+        let vocalAsset = Self.asset(vocalURL, version: voice)
+        let instrumentalAsset = Self.asset(instrumentalURL, version: backing)
         let vocalSources = try await vocalAsset.loadTracks(withMediaType: .audio)
         let instrumentalSources = try await instrumentalAsset.loadTracks(withMediaType: .audio)
         guard let vocalSource = vocalSources.first, let instrumentalSource = instrumentalSources.first else {
@@ -117,8 +143,8 @@ final class PracticePlaybackController: ObservableObject {
 
         // With both switches on, use the original stereo signal, not a lossy sum of stems.
         var originalTrack: AVMutableCompositionTrack?
-        if let originalURL {
-            let asset = AVURLAsset(url: originalURL)
+        if let originalURL, let original {
+            let asset = Self.asset(originalURL, version: original)
             if let source = try await asset.loadTracks(withMediaType: .audio).first,
                let track = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
                 let length = try await asset.load(.duration)
@@ -139,6 +165,7 @@ final class PracticePlaybackController: ObservableObject {
             recorded = track
         }
         try Task.checkCancellation()
+        guard request == loadID else { throw CancellationError() }
         self.recordingTrack = recorded
         self.recordingEnabled = true
         self.mixTrack = originalTrack
@@ -219,6 +246,22 @@ final class PracticePlaybackController: ObservableObject {
         stopNotePreview()
         let ticket = UUID()
         previewID = ticket
+        previewTask = Task { [weak self] in
+            var clip: VocalPreview?
+            if self?.rate == 1 { clip = try? await VocalPreview.read(vocalURL, range: range) }
+            guard let self, !Task.isCancelled, previewID == ticket, !isPlaying else { return }
+            if rate == 1, let clip {
+                do {
+                    try previewPlayer.play(clip, output: player.audioOutputDeviceUniqueID)
+                    return
+                } catch { previewPlayer.stop() }
+            }
+            streamPreview(vocalURL, range: range, ticket: ticket)
+        }
+    }
+
+    /// Preserve spectral time stretching for slower speeds and stream long clips.
+    private func streamPreview(_ vocalURL: URL, range: ClosedRange<Double>, ticket: UUID) {
         let item = AVPlayerItem(url: vocalURL)
         item.audioTimePitchAlgorithm = .spectral
         item.forwardPlaybackEndTime = CMTime(seconds: range.upperBound, preferredTimescale: 60000)
@@ -236,6 +279,9 @@ final class PracticePlaybackController: ObservableObject {
 
     func stopNotePreview() {
         previewID = nil
+        previewTask?.cancel()
+        previewTask = nil
+        previewPlayer.stop()
         notePlayer?.pause()
         notePlayer = nil
     }
@@ -352,7 +398,7 @@ final class PracticePlaybackController: ObservableObject {
         let finished = seconds >= end || (reachedEnd && end - seconds < 0.002)
         clock.update(mediaTime: finished ? end : seconds)
         guard finished else { return }
-        guard let delay = captureTiming?.milliseconds, delay > 0 else {
+        guard let delay = captureTiming?.milliseconds, delay > 0 || practiceInput != nil else {
             completePass()
             return
         }
@@ -361,7 +407,9 @@ final class PracticePlaybackController: ObservableObject {
         finalAnchor = (ProcessInfo.processInfo.systemUptime, seconds, rate)
         player.pause()
         pendingCompletion = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(delay + 100))
+            try? await Task.sleep(for: .milliseconds(max(0, delay) + 100))
+            guard !Task.isCancelled else { return }
+            await self?.practiceInput?.flushPitch()
             guard !Task.isCancelled else { return }
             self?.completePass()
         }

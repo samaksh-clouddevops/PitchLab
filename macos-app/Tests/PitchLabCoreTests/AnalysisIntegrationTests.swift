@@ -4,6 +4,20 @@ import Testing
 
 @Suite("Analysis integration")
 struct AnalysisIntegrationTests {
+    @Test("Waveform bins preserve peaks across partial reads and stereo channels")
+    func vocalOverview() {
+        var overview = VocalOverview(frames: 10, columns: 4)
+        let samples: [Float] = [0, -0.5, 0, 0, 0, 0.125, 0, 0, 0, -1]
+        Array(samples.prefix(6)).withUnsafeBufferPointer { overview.include($0, at: 0) }
+        Array(samples.dropFirst(6)).withUnsafeBufferPointer { overview.include($0, at: 6) }
+        #expect(overview.peaks == [0.5, 0, 0.125, 1])
+        let other: [Float] = [0.5, -0.75, 0, 0, 0, 0.25]
+        other.withUnsafeBufferPointer { overview.include($0, at: 2) }
+        #expect(overview.peaks == [0.5, 0.75, 0.25, 1])
+        #expect(VocalOverview(frames: 100_000_000).peaks.count == 1536)
+        #expect(VocalOverview(frames: 0).peaks.isEmpty)
+    }
+
     @Test("Later phrases ignore queued time ticks, superseded seeks and late resumes")
     func phraseSeeks() {
         var clock = PhrasePlaybackClock()
@@ -65,6 +79,13 @@ struct AnalysisIntegrationTests {
         messages.consume(Data([10])) { events.append($0) }
         #expect(events == [Data(json.utf8)])
         #expect(messages.failure == "Missing model")
+        #expect(messages.reply?.type == "error")
+        var next = WorkerMessages()
+        for byte in "{\"id\":\"second\",\"type\":\"complete\"}\n".utf8 {
+            next.consume(Data([byte])) { events.append($0) }
+        }
+        #expect(next.reply?.id == "second" && next.reply?.type == "complete")
+        #expect(next.failure == nil)
     }
 
     @Test("Legacy catalog entries remember separate phrase positions across restarts")
@@ -106,6 +127,12 @@ struct AnalysisIntegrationTests {
         let reopened = try SongLibrary(directory: root)
         #expect(try reopened.entries().first?.lastPhrase == 2)
         #expect(try reopened.open(entry.id).file_hash == song.file_hash)
+        let waveform = try await VocalOverview.read(song.vocal_stem)
+        #expect(waveform.peaks.contains { $0 > 0 })
+        let second = try await library.importSong(from: fixture, isolated: true, phraseLimit: 12) { _ in }
+        #expect(second.vocal_stem != song.vocal_stem)
+        #expect(second.file_hash == song.file_hash)
+        #expect(try library.entries().count == 2)
     }
 
     @Test("Find a python3-only virtual environment and skip broken links")

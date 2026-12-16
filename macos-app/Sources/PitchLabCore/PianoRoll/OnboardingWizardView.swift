@@ -1,17 +1,23 @@
 import SwiftUI
 
 public final class OnboardingAudioBridge: @unchecked Sendable {
-    public var onPitchUpdate: (@Sendable (Float, Float) -> Void)?
+    public var onPitchUpdate: (@MainActor @Sendable (Float, Float) -> Void)?
     public let audioEngine = AudioEngineManager()
     public let rangeDetector = VocalRangeDetector()
     public private(set) var isMicActive: Bool = false
+    private var session = UUID()
     
     public init() {}
     
     public func start() throws {
         guard !isMicActive else { return }
+        let current = UUID()
+        session = current
         audioEngine.onLivePitchDetected = { [weak self] (f0: Float, conf: Float) in
-            self?.onPitchUpdate?(f0, conf)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isMicActive, self.session == current else { return }
+                self.onPitchUpdate?(f0, conf)
+            }
         }
         try audioEngine.selectInputDevice(uniqueID: UserDefaults.standard.string(forKey: "pitchlab.audioInputUID"))
         try audioEngine.startLiveInputMonitoring(channel: UserDefaults.standard.integer(forKey: "pitchlab.inputChannel"))
@@ -132,23 +138,21 @@ public struct OnboardingWizardView: View {
         .frame(minWidth: 620, minHeight: 540)
         .onAppear {
             bridge.onPitchUpdate = { (f0, conf) in
-                DispatchQueue.main.async {
-                    self.liveF0 = f0
-                    self.liveConf = conf
-                    if self.currentStep == 4, f0 > 0, conf > 0.85, self.pitchErrors.count < 150 {
-                        let hz = Double(f0)
-                        let target = 220 * pow(2.0, log2(hz / 220).rounded())
-                        self.pitchErrors.append(abs(PitchScorer.centsDeviation(userHz: hz, refHz: target)))
+                self.liveF0 = f0
+                self.liveConf = conf
+                if self.currentStep == 4, f0 > 0, conf > 0.85, self.pitchErrors.count < 150 {
+                    let hz = Double(f0)
+                    let target = 220 * pow(2.0, log2(hz / 220).rounded())
+                    self.pitchErrors.append(abs(PitchScorer.centsDeviation(userHz: hz, refHz: target)))
+                }
+                if self.currentStep == 2 && f0 > 0 && conf > 0.85 {
+                    self.bridge.rangeDetector.feed(f0: f0, confidence: conf)
+                    let hz = Double(f0)
+                    if self.lowestHz == 0 || hz < self.lowestHz {
+                        self.lowestHz = hz
                     }
-                    if self.currentStep == 2 && f0 > 0 && conf > 0.85 {
-                        self.bridge.rangeDetector.feed(f0: f0, confidence: conf)
-                        let hz = Double(f0)
-                        if self.lowestHz == 0 || hz < self.lowestHz {
-                            self.lowestHz = hz
-                        }
-                        if hz > self.highestHz {
-                            self.highestHz = hz
-                        }
+                    if hz > self.highestHz {
+                        self.highestHz = hz
                     }
                 }
             }

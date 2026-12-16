@@ -61,7 +61,7 @@ public struct SongLibrary: Sendable {
         let folder = directory.appendingPathComponent(id.uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         do {
-            try await LocalPythonRuntime.run("cli.py", arguments: ["--audio", source.path, "--outdir", folder.path,
+            try await LocalPythonRuntime.analyze(arguments: ["--audio", source.path, "--outdir", folder.path,
                 "--mode", isolated ? "isolated_vocal" : "demucs_local", "--max-phrase-seconds", String(phraseLimit)], progress: progress)
             let song = try open(id)
             let entry = Entry(id: id, title: source.deletingPathExtension().lastPathComponent, hash: song.file_hash,

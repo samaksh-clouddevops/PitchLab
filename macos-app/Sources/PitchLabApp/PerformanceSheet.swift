@@ -34,12 +34,13 @@ struct PerformanceSheet: View {
             case .saving: ProgressView("Saving and scoring on this Mac…")
             case .recording:
                 Label("Recording microphone", systemImage: "record.circle.fill").foregroundStyle(.red).font(.headline)
-                PerformanceTimeline(playback: player.playback, song: player.song, trace: [], recording: true, hideCues: hideCues)
+                PerformanceTimeline(playback: player.playback, song: player.song, layout: player.layout,
+                                    trace: player.trace, recording: true, hideCues: hideCues)
                 Button("Stop and discard") { player.stop() }.keyboardShortcut(.cancelAction)
             case .reviewing:
                 if let take = player.selected, let report = player.review, let assets = player.reviewAssets {
-                    PerformanceTimeline(playback: player.playback, song: player.song, trace: player.trace,
-                                        recording: false, hideCues: false).id(take.id)
+                    PerformanceTimeline(playback: player.playback, song: player.song, layout: player.layout,
+                                        trace: player.trace, recording: false, hideCues: false).id(take.id)
                     PerformanceReportView(take: take, report: report, song: player.song, assets: assets, playback: player.playback,
                         isLatest: !player.takes.contains { $0.createdAt > take.createdAt && PerformanceReview.comparable($0, take) },
                         compare: { player.review($0) }, practice: { index in
@@ -112,7 +113,8 @@ struct PerformanceSheet: View {
 private struct PerformanceTimeline: View {
     @ObservedObject var playback: PracticePlaybackController
     let song: SongAnalysis
-    let trace: [(time: Double, f0: Double)]
+    let layout: PianoRollLayout
+    let trace: PianoRollTrace
     let recording: Bool
     let hideCues: Bool
     @State private var voice = true
@@ -124,10 +126,9 @@ private struct PerformanceTimeline: View {
     var body: some View {
         let time = playback.currentTime
         if !hideCues {
-            TimelineView(.animation(minimumInterval: 1.0 / 60, paused: !playback.isPlaying)) { _ in
-                let position = playback.displayTime()
-                PianoRollView(notes: song.notes, pitchContour: song.pitch_contour, liveUserContour: visibleTrace(position),
-                              currentTime: position, visibleDuration: 9, onSeek: { playback.seek(to: $0) })
+            RollTimeline(active: playback.isPlaying) {
+                PianoRollView(layout: layout, trace: trace, currentTime: playback.displayTime(),
+                              visibleDuration: 9, onSeek: { playback.seek(to: $0) })
             }
             .frame(height: recording ? 300 : 176).allowsHitTesting(!recording)
         }
@@ -157,15 +158,6 @@ private struct PerformanceTimeline: View {
         }
     }
 
-    // Avoid rebuilding a full song's pitch path on each display tick.
-    private func visibleTrace(_ time: Double) -> [(time: Double, f0: Double)] {
-        var low = 0, high = trace.count
-        while low < high {
-            let mid = (low + high) / 2
-            if trace[mid].time < time - 3 { low = mid + 1 } else { high = mid }
-        }
-        return Array(trace[low...].prefix { $0.time <= time + 9 })
-    }
 }
 
 private func stamp(_ seconds: Double) -> String {

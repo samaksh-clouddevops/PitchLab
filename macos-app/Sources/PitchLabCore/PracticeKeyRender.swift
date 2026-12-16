@@ -6,6 +6,14 @@ public final class PracticeKeyRender: Sendable {
     private var folder: URL { root.appendingPathComponent("render") }
     public var voice: URL { folder.appendingPathComponent("voice.wav") }
     private var backing: URL { folder.appendingPathComponent("backing.wav") }
+    private struct Key: Hashable, Sendable {
+        let voice: StemVersion
+        let backing: StemVersion?
+        let steps: Int
+        let preview: ClosedRange<Double>?
+    }
+    // A player also retains its own render, so eviction cannot delete playing audio.
+    private static let renders = PracticeAssetCache<Key, PracticeKeyRender>(limit: 512 * 1024 * 1024)
 
     private init() throws {
         let files = FileManager.default
@@ -32,6 +40,23 @@ public final class PracticeKeyRender: Sendable {
         guard PracticeKey.offsets.contains(steps), steps != 0 else {
             throw NSError(domain: "PitchLabKey", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid practice key offset."])
         }
+        let needsBacking = preview == nil && original.separation_mode != "isolated_vocal"
+        let key = try Key(voice: StemVersion(original.vocal_stem),
+                          backing: needsBacking ? StemVersion(original.instrumental_stem) : nil,
+                          steps: steps, preview: preview)
+        return try await renders.value(for: key, cost: { files in
+            let voice = (try? StemVersion(files.voice.path).size) ?? 0
+            let backing = (try? StemVersion(files.backing.path).size) ?? 0
+            return max(8 * 1024 * 1024, voice + backing)
+        }, valid: { files in
+            FileManager.default.isReadableFile(atPath: files.voice.path) &&
+                (!needsBacking || FileManager.default.isReadableFile(atPath: files.backing.path))
+        }) {
+            try await generate(original, steps: steps, preview: preview)
+        }
+    }
+
+    private static func generate(_ original: SongAnalysis, steps: Int, preview: ClosedRange<Double>?) async throws -> PracticeKeyRender {
         let files = try PracticeKeyRender()
         var args = ["--vocal", original.vocal_stem, "--steps", String(steps), "--folder", files.folder.path]
         if let preview {

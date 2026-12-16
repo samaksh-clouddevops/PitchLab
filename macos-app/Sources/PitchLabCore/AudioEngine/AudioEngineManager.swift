@@ -50,6 +50,7 @@ public final class AudioEngineManager: NSObject, @unchecked Sendable {
     private var engine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
     private var captureEngine: AVAudioEngine?
+    private var pitchInput: PitchInputQueue?
     private var metronomeEngine: AVAudioEngine?
     private var metronomePlayer: AVAudioPlayerNode?
     private var metronomeOutputUID: String?
@@ -86,7 +87,7 @@ public final class AudioEngineManager: NSObject, @unchecked Sendable {
         engine.attach(player)
         engine.connect(player, to: engine.mainMixerNode, format: nil)
         if let metronomeOutputUID, !metronomeOutputUID.isEmpty {
-            try applyMetronomeOutput(uniqueID: metronomeOutputUID, engine: engine)
+            try Self.applyOutput(uniqueID: metronomeOutputUID, engine: engine)
         }
         engine.prepare()
         self.metronomeEngine = engine
@@ -94,7 +95,7 @@ public final class AudioEngineManager: NSObject, @unchecked Sendable {
         return (engine, player)
     }
 
-    private func applyMetronomeOutput(uniqueID: String, engine: AVAudioEngine) throws {
+    static func applyOutput(uniqueID: String, engine: AVAudioEngine) throws {
         guard let deviceID = AudioDeviceManager.deviceID(forUniqueID: uniqueID),
               let audioUnit = engine.outputNode.audioUnit else {
             throw NSError(domain: "PitchLabMetronome", code: 1, userInfo: [NSLocalizedDescriptionKey: "That playback device is no longer available."])
@@ -237,45 +238,28 @@ public final class AudioEngineManager: NSObject, @unchecked Sendable {
               inputFormat.commonFormat == .pcmFormatFloat32 else {
             throw NSError(domain: "PitchLabAudio", code: 2, userInfo: [NSLocalizedDescriptionKey: "Check your input format and channel in Settings. This device has \(inputFormat.channelCount) channel(s)."])
         }
-        // A tap owns its tracker and callback snapshots for its entire lifetime.
+        // Each take owns its tracker and callback snapshots. The tap only selects
+        // the input channel, timestamps it and copies to independent destinations.
         let sampleRate = inputFormat.sampleRate
         try recording?.prepare(sampleRate: sampleRate)
-        let tracker = RealtimePitchTracker(sampleRate: Float(sampleRate), bufferSize: max(2048, Int(sampleRate * 0.04)))
-        let detected = onLivePitchDetected
-        let timestamped = onLivePitchSampleDetected
-        let exercise = onExerciseSample
-        let dense = timestamped != nil || exercise != nil
-        let gate = LiveVoiceGate(roomUntil: ProcessInfo.processInfo.systemUptime + Self.roomToneSeconds)
-        inputNode.installTap(onBus: 0, bufferSize: dense ? 1024 : 2048, format: inputFormat) { buffer, time in
+        let dense = onLivePitchSampleDetected != nil || onExerciseSample != nil
+        let input = PitchInputQueue.live(sampleRate: sampleRate,
+            roomUntil: ProcessInfo.processInfo.systemUptime + Self.roomToneSeconds,
+            detected: onLivePitchDetected, timestamped: onLivePitchSampleDetected, exercise: onExerciseSample)
+        inputNode.installTap(onBus: 0, bufferSize: dense ? 512 : 2048, format: inputFormat) { buffer, time in
             guard let channelData = buffer.floatChannelData, buffer.frameLength > 0 else { return }
-            let callback = ProcessInfo.processInfo.systemUptime
             let frameLength = Int(buffer.frameLength)
+            let start = time.isHostTimeValid ? AVAudioTime.seconds(forHostTime: time.hostTime)
+                : ProcessInfo.processInfo.systemUptime - Double(frameLength) / sampleRate
             let index = channel > 0 ? channel - 1 : Self.strongestChannel(channelData, count: Int(buffer.format.channelCount), frames: frameLength)
-            let start = time.isHostTimeValid ? AVAudioTime.seconds(forHostTime: time.hostTime) : nil
-            recording?.append(channelData[index], frames: frameLength,
-                              host: start ?? callback - Double(frameLength) / sampleRate)
-            let lastCenter = PracticeCaptureTiming.windowCenter(bufferStart: start, callback: callback,
-                frames: frameLength, window: tracker.bufferSize, sampleRate: sampleRate)
-            // Core Audio can supply a larger tap than requested. Keep the practice
-            // contour dense without changing the onboarding callback cadence.
-            let chunk = dense ? tracker.bufferSize / 2 : frameLength
-            for offset in stride(from: 0, to: frameLength, by: chunk) {
-                let count = min(chunk, frameLength - offset)
-                let (f0, conf) = tracker.process(samples: channelData[index].advanced(by: offset), count: count)
-                let remaining = frameLength - offset - count
-                if remaining == 0 { detected?(f0, conf) }
-                guard dense, tracker.didAnalyzeWindow else { continue }
-                let center = lastCenter - Double(remaining) / sampleRate
-                gate.observe(.init(hz: f0, confidence: conf, time: center, power: tracker.windowPower)) { sample in
-                    timestamped?(sample.hz, sample.confidence, sample.time)
-                    exercise?(sample.hz, sample.confidence, sample.time, sample.power)
-                }
-            }
+            recording?.append(channelData[index], frames: frameLength, host: start)
+            input.submit(channelData[index], frames: frameLength, start: start)
         }
         
         do {
             captureEngine.prepare()
             try captureEngine.start()
+            pitchInput = input
             isCaptureRunning = true
         } catch {
             inputNode.removeTap(onBus: 0)
@@ -315,10 +299,15 @@ public final class AudioEngineManager: NSObject, @unchecked Sendable {
         captureInputUID = uniqueID
     }
     
+    @MainActor public func flushPitch() async {
+        await pitchInput?.flush()
+    }
+
     public func stop() {
         if isCaptureRunning, let captureEngine {
             captureEngine.inputNode.removeTap(onBus: 0)
             captureEngine.stop()
+            pitchInput = nil
             isCaptureRunning = false
         }
     }

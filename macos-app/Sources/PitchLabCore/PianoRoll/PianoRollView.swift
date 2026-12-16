@@ -3,17 +3,19 @@ import AppKit
 
 /// A viewport-based pitch editor with a piano keyboard, time ruler and tap-to-seek timeline.
 public struct PianoRollView: View {
-    public let notes: [NoteEvent]
-    public let pitchContour: [PitchContourPoint]
-    public let techniqueMarkers: [VocalTechniqueMarker]
-    public let liveUserContour: [(time: Double, f0: Double)]
+    private let layout: PianoRollLayout
+    private let trace: PianoRollTrace
     public let currentTime: Double
     public let visibleDuration: Double
     public let viewportStart: Double?
     public var onSeek: (Double) -> Void
 
-    private let minMidi: Int
-    private let maxMidi: Int
+    @State private var extraRows = 0
+    @State private var shift = 0
+    private var range: ClosedRange<Int> { layout.displayRange(extraRows: extraRows, shift: shift) }
+    private var minMidi: Int { range.lowerBound }
+    private var maxMidi: Int { range.upperBound }
+    private var window: ClosedRange<Double> { windowStart...(windowStart + visibleDuration) }
     private let keyboardWidth: CGFloat = 54
     private let rulerHeight: CGFloat = 26
 
@@ -27,39 +29,52 @@ public struct PianoRollView: View {
         viewportStart: Double? = nil,
         onSeek: @escaping (Double) -> Void = { _ in }
     ) {
-        self.notes = notes
-        self.pitchContour = pitchContour
-        self.techniqueMarkers = techniqueMarkers
-        self.liveUserContour = liveUserContour
+        let layout = PianoRollLayout(notes: notes, pitchContour: pitchContour, techniqueMarkers: techniqueMarkers)
+        var trace = PianoRollTrace()
+        for sample in liveUserContour {
+            trace.append(time: sample.time, hz: sample.f0, cue: nil, level: .intermediate)
+        }
+        self.init(layout: layout, trace: trace, currentTime: currentTime, visibleDuration: visibleDuration,
+                  viewportStart: viewportStart, onSeek: onSeek)
+    }
+
+    public init(layout: PianoRollLayout, trace: PianoRollTrace, currentTime: Double,
+                visibleDuration: Double, viewportStart: Double? = nil,
+                onSeek: @escaping (Double) -> Void = { _ in }) {
+        self.layout = layout
+        self.trace = trace
         self.currentTime = currentTime
         self.visibleDuration = max(0.1, visibleDuration)
         self.viewportStart = viewportStart
         self.onSeek = onSeek
-        // Compute these once per view update, not for every point in each Canvas.
-        let bounds = Self.midiBounds(notes: notes, liveUserContour: liveUserContour)
-        self.minMidi = bounds.lowerBound
-        self.maxMidi = bounds.upperBound
     }
 
     public var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
-                Color.clear.frame(width: keyboardWidth, height: rulerHeight)
+                scaleMenu.frame(width: keyboardWidth, height: rulerHeight)
                 timeRuler.frame(height: rulerHeight)
             }
             HStack(spacing: 0) {
-                keyboard
+                CachedRollLayer(layout: layout, range: range) { keyboard }.equatable()
                     .frame(width: keyboardWidth)
                 GeometryReader { geometry in
                     ZStack(alignment: .topLeading) {
-                        drawGrid(size: geometry.size)
-                        drawTargetNotes(size: geometry.size)
-                        drawTechniqueMarkers(size: geometry.size)
-                        drawReferenceContour(size: geometry.size)
-                        drawLiveUserContour(size: geometry.size)
+                        CachedRollLayer(layout: layout, range: range) { drawGrid }.equatable()
+                        CachedRollLayer(layout: layout, range: range, window: window) {
+                            ZStack {
+                                drawTargetNotes
+                                drawTechniqueMarkers
+                                drawReferenceContour
+                            }
+                        }.equatable()
+                        activeHighlight
+                        if !trace.points.isEmpty {
+                            LiveTraceCanvas(trace: trace, range: range, window: window, time: currentTime)
+                        }
                         playhead(size: geometry.size)
                             .transaction { $0.animation = nil }
-                        if !liveUserContour.isEmpty {
+                        if !trace.points.isEmpty {
                             livePitchLegend
                                 .padding(8)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
@@ -89,23 +104,16 @@ public struct PianoRollView: View {
 
     private var windowStart: Double { viewportStart ?? max(0, currentTime - visibleDuration * 0.3) }
 
-    private static func midiBounds(notes: [NoteEvent], liveUserContour: [(time: Double, f0: Double)]) -> ClosedRange<Int> {
-        let targets = notes.map { Double($0.midi_note) }
-        let live = liveUserContour.compactMap { point -> Double? in
-            guard point.f0 > 0 else { return nil }
-            return 69 + 12 * log2(point.f0 / 440)
-        }
-        let pitches = targets + live
-        guard let low = pitches.min(), let high = pitches.max() else { return 48...76 }
-        var lower = max(24, Int(floor(low)) - 4)
-        var upper = min(96, Int(ceil(high)) + 4)
-        if upper - lower < 18 {
-            let missing = 18 - (upper - lower)
-            lower = max(24, lower - missing / 2)
-            upper = min(96, upper + missing - missing / 2)
-            if upper - lower < 18 { lower = max(24, upper - 18) }
-        }
-        return lower...upper
+    private var scaleMenu: some View {
+        Menu {
+            Button("Zoom in") { extraRows -= 2 }.disabled(range.count <= 9)
+            Button("Zoom out") { extraRows += 2 }.disabled(range.count >= 128)
+            Button("Show higher notes") { shift += 3 }.disabled(maxMidi == 127)
+            Button("Show lower notes") { shift -= 3 }.disabled(minMidi == 0)
+            Button("Fit melody") { shift = 0; extraRows = 0 }
+        } label: { Image(systemName: "arrow.up.and.down") }
+        .menuStyle(.borderlessButton).padding(.horizontal, 6)
+        .accessibilityLabel("Pitch range").help("Zoom or move the pitch range")
     }
 
     private var keyboard: some View {
@@ -170,7 +178,7 @@ public struct PianoRollView: View {
         return 0.5
     }
 
-    private func drawGrid(size: CGSize) -> some View {
+    private var drawGrid: some View {
         Canvas { context, canvasSize in
             let rowHeight = canvasSize.height / CGFloat(maxMidi - minMidi + 1)
             for row in 0...maxMidi - minMidi {
@@ -190,10 +198,10 @@ public struct PianoRollView: View {
         }
     }
 
-    private func drawTargetNotes(size: CGSize) -> some View {
+    private var drawTargetNotes: some View {
         Canvas { context, canvasSize in
             let rowHeight = canvasSize.height / CGFloat(maxMidi - minMidi + 1)
-            for note in notes {
+            for note in layout.visibleNotes(window) {
                 guard (minMidi...maxMidi).contains(note.midi_note) else { continue }
                 let x = timeToX(time: note.start_time, width: canvasSize.width)
                 let width = timeToX(time: note.end_time, width: canvasSize.width) - x
@@ -201,9 +209,8 @@ public struct PianoRollView: View {
                 let y = midiToY(midi: Double(note.midi_note), height: canvasSize.height)
                 let rect = CGRect(x: x, y: y - rowHeight * 0.38, width: max(1, width), height: rowHeight * 0.76)
                 let shape = Path(roundedRect: rect, cornerRadius: min(4, rowHeight * 0.2))
-                let active = currentTime >= note.start_time && currentTime < note.end_time
-                context.fill(shape, with: .color(Color.accentColor.opacity(active ? 0.42 : 0.24)))
-                context.stroke(shape, with: .color(Color.accentColor.opacity(active ? 1 : 0.62)), lineWidth: active ? 2 : 0.8)
+                context.fill(shape, with: .color(Color.accentColor.opacity(0.24)))
+                context.stroke(shape, with: .color(Color.accentColor.opacity(0.62)), lineWidth: 0.8)
                 if rect.width > 14 {
                     let labelSize = min(9, max(6, rect.width * 0.30))
                     context.draw(Text(note.note_name).font(.system(size: labelSize, weight: .semibold)).foregroundColor(Color.primary.opacity(0.9)), at: CGPoint(x: rect.midX, y: rect.midY), anchor: .center)
@@ -212,24 +219,29 @@ public struct PianoRollView: View {
         }
     }
 
-    private func drawTechniqueMarkers(size: CGSize) -> some View {
+    private var activeHighlight: some View {
+        Canvas { context, size in
+            guard let note = layout.activeNote(at: currentTime), range.contains(note.midi_note) else { return }
+            let row = size.height / CGFloat(range.count)
+            let x = timeToX(time: note.start_time, width: size.width)
+            let y = midiToY(midi: Double(note.midi_note), height: size.height)
+            let width = timeToX(time: note.end_time, width: size.width) - x
+            let rect = CGRect(x: x, y: y - row * 0.38, width: max(1, width), height: row * 0.76)
+            let path = Path(roundedRect: rect, cornerRadius: min(4, row * 0.2))
+            context.fill(path, with: .color(Color.accentColor.opacity(0.2)))
+            context.stroke(path, with: .color(.accentColor), lineWidth: 2)
+        }
+    }
+
+    private var drawTechniqueMarkers: some View {
         Canvas { context, canvasSize in
             let rowHeight = canvasSize.height / CGFloat(maxMidi - minMidi + 1)
-            for marker in techniqueMarkers where marker.kind == "vibrato" {
-                guard marker.end_time >= windowStart,
-                      marker.start_time <= windowStart + visibleDuration else { continue }
-                let overlappingNotes = notes.filter {
-                    $0.start_time < marker.end_time && $0.end_time > marker.start_time
-                }
-                let note = overlappingNotes.first ?? notes.min {
-                    abs(($0.start_time + $0.end_time) / 2 - (marker.start_time + marker.end_time) / 2)
-                        < abs(($1.start_time + $1.end_time) / 2 - (marker.start_time + marker.end_time) / 2)
-                }
-                guard let note, (minMidi...maxMidi).contains(note.midi_note) else { continue }
-
-                let x0 = max(0, timeToX(time: marker.start_time, width: canvasSize.width))
-                let x1 = min(canvasSize.width, timeToX(time: marker.end_time, width: canvasSize.width))
-                let noteY = midiToY(midi: Double(note.midi_note), height: canvasSize.height)
+            for marker in layout.markers {
+                if marker.start > window.upperBound { break }
+                guard marker.end >= windowStart, range.contains(marker.midi) else { continue }
+                let x0 = max(0, timeToX(time: marker.start, width: canvasSize.width))
+                let x1 = min(canvasSize.width, timeToX(time: marker.end, width: canvasSize.width))
+                let noteY = midiToY(midi: Double(marker.midi), height: canvasSize.height)
                 let labelHeight = max(12, rowHeight * 0.72)
                 let labelWidth: CGFloat = 48
                 let labelX = min(max(2, x0), max(2, canvasSize.width - labelWidth - 2))
@@ -246,84 +258,33 @@ public struct PianoRollView: View {
         }
     }
 
-    private func drawReferenceContour(size: CGSize) -> some View {
+    private var drawReferenceContour: some View {
         Canvas { context, canvasSize in
             var path = Path()
             var started = false
-            var previousTime: Double?
-            // Contour timestamps are sorted, even across silent gaps. Skip the
-            // preceding song instead of scanning it on every display tick.
-            var low = 0, high = pitchContour.count
-            while low < high {
-                let mid = (low + high) / 2
-                if pitchContour[mid].t < windowStart { low = mid + 1 } else { high = mid }
-            }
-            for point in pitchContour[low...] {
-                if point.t > windowStart + visibleDuration { break }
-                let midi = point.f0 > 0 ? 69 + 12 * log2(point.f0 / 440) : -1
-                guard point.f0 > 0, point.c >= 0.3, (Double(minMidi)...Double(maxMidi)).contains(midi) else {
-                    started = false
-                    previousTime = nil
-                    continue
-                }
-                let x = timeToX(time: point.t, width: canvasSize.width)
-                let y = midiToY(midi: midi, height: canvasSize.height)
-                if let previousTime, point.t - previousTime > 0.05 { started = false }
-                if !started { path.move(to: CGPoint(x: x, y: y)); started = true }
+            let origin = windowStart
+            let scale = Double(canvasSize.width) / visibleDuration
+            let row = Double(canvasSize.height) / Double(range.count)
+            let top = Double(maxMidi) + 0.5
+            for point in layout.reference.visible(window) {
+                let x = (point.time - origin) * scale
+                let y = (top - point.midi) * row
+                if !started || !point.joins { path.move(to: CGPoint(x: x, y: y)); started = true }
                 else { path.addLine(to: CGPoint(x: x, y: y)) }
-                previousTime = point.t
             }
             context.stroke(path, with: .color(Color(red: 0.61, green: 0.57, blue: 0.88).opacity(0.95)), style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
         }
     }
 
-    private func drawLiveUserContour(size: CGSize) -> some View {
-        Canvas { context, canvasSize in
-            var path = Path()
-            var started = false
-            var previousTime: Double?
-            var previousMidi: Double?
-            for point in liveUserContour {
-                let midi = point.f0 > 0 ? 69 + 12 * log2(point.f0 / 440) : -1
-                guard point.f0 > 0, (Double(minMidi)...Double(maxMidi)).contains(midi) else {
-                    started = false
-                    previousTime = nil
-                    continue
-                }
-                let x = timeToX(time: point.time, width: canvasSize.width)
-                let y = midiToY(midi: midi, height: canvasSize.height)
-                if let previousTime, point.time <= previousTime || point.time - previousTime > 0.06 { started = false }
-                // Don't draw a fictitious slide through every intervening note.
-                if let previousMidi, abs(midi - previousMidi) > 1.5 { started = false }
-                if !started { path.move(to: CGPoint(x: x, y: y)); started = true }
-                else { path.addLine(to: CGPoint(x: x, y: y)) }
-                previousTime = point.time
-                previousMidi = midi
-            }
-            let liveColor = Color(red: 0.08, green: 0.62, blue: 0.39)
-            context.stroke(path, with: .color(liveColor), style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
-
-            // A live point makes the user's current pitch visible even when it
-            // closely follows and overlaps the original vocal contour.
-            if let point = liveUserContour.last,
-               abs(currentTime - point.time) <= 0.12,
-               point.time >= windowStart, point.time <= windowStart + visibleDuration {
-                let midi = 69 + 12 * log2(point.f0 / 440)
-                if (Double(minMidi)...Double(maxMidi)).contains(midi) {
-                    let center = CGPoint(x: timeToX(time: point.time, width: canvasSize.width),
-                                         y: midiToY(midi: midi, height: canvasSize.height))
-                    let marker = CGRect(x: center.x - 4.5, y: center.y - 4.5, width: 9, height: 9)
-                    context.fill(Path(ellipseIn: marker), with: .color(liveColor))
-                    context.stroke(Path(ellipseIn: marker), with: .color(.white), lineWidth: 1.5)
-                }
-            }
-        }
-    }
-
     private var livePitchLegend: some View {
         HStack(spacing: 10) {
-            legendItem(color: Color(red: 0.61, green: 0.57, blue: 0.88), title: "Original vocal")
-            legendItem(color: Color(red: 0.08, green: 0.62, blue: 0.39), title: "Your pitch")
+            if !layout.reference.isEmpty {
+                legendItem(color: Color(red: 0.61, green: 0.57, blue: 0.88), title: "Reference")
+            }
+            legendItem(color: RollBand.inTune.color, title: "In tune")
+            legendItem(color: RollBand.near.color, title: "Near")
+            legendItem(color: RollBand.off.color, title: "Off")
+            legendItem(color: RollBand.neutral.color, title: "No target")
         }
         .font(.system(size: 10, weight: .medium))
         .padding(.horizontal, 9)
@@ -357,4 +318,27 @@ public struct PianoRollView: View {
     private func timeToX(time: Double, width: CGFloat) -> CGFloat {
         width * CGFloat((time - windowStart) / visibleDuration)
     }
+}
+
+/// The keyboard and grid do not depend on time. In phrase mode even the melody
+/// stays fixed. GeometryReader and Canvas still respond to resizing and appearance.
+private struct CachedRollLayer<Content: View>: View, Equatable {
+    let layout: PianoRollLayout
+    let range: ClosedRange<Int>
+    let window: ClosedRange<Double>?
+    let content: () -> Content
+
+    init(layout: PianoRollLayout, range: ClosedRange<Int>, window: ClosedRange<Double>? = nil,
+         @ViewBuilder content: @escaping () -> Content) {
+        self.layout = layout
+        self.range = range
+        self.window = window
+        self.content = content
+    }
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.layout === rhs.layout && lhs.range == rhs.range && lhs.window == rhs.window
+    }
+
+    var body: some View { content() }
 }

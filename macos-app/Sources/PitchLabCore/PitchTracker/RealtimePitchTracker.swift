@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(Accelerate)
 import Accelerate
+#endif
 
 /// Low-latency YIN tracker. Input tap buffers are accumulated into a fixed-size
 /// rolling window so devices that deliver smaller chunks still produce readings.
@@ -19,7 +21,7 @@ public final class RealtimePitchTracker: @unchecked Sendable {
     private var writeIndex = 0
     private var samplesAvailable = 0
     private var samplesSinceAnalysis = 0
-    /// Mean square of the same window as the returned pitch, read on the tap thread only.
+    /// Read only by the serial analysis consumer.
     private(set) var windowPower: Float = 0
     private(set) var didAnalyzeWindow = false
 
@@ -36,25 +38,47 @@ public final class RealtimePitchTracker: @unchecked Sendable {
         self.cmndfBuffer = [Float](repeating: 0, count: min(max(512, bufferSize) / 2, Int(sampleRate / minFrequency)) + 1)
     }
 
+    /// Split large or uneven device blocks exactly at the next analysis boundary.
+    var framesUntilAnalysis: Int {
+        samplesAvailable < bufferSize ? bufferSize - samplesAvailable : hopSize - samplesSinceAnalysis
+    }
+
+    func reset() {
+        writeIndex = 0
+        samplesAvailable = 0
+        samplesSinceAnalysis = 0
+        windowPower = 0
+        didAnalyzeWindow = false
+    }
+
     /// Accepts any positive chunk length. Returns a new estimate after each hop,
     /// and silence between hops so callers don't duplicate stale readings.
     public func process(samples: UnsafePointer<Float>, count: Int) -> (f0: Float, confidence: Float) {
         windowPower = 0
         didAnalyzeWindow = false
         guard count > 0 else { return (0, 0) }
-        for index in 0..<count {
-            ringBuffer[writeIndex] = samples[index]
-            writeIndex = (writeIndex + 1) % bufferSize
-            samplesAvailable = min(bufferSize, samplesAvailable + 1)
-            samplesSinceAnalysis += 1
+        let retained = min(count, bufferSize)
+        let source = samples.advanced(by: count - retained)
+        let first = min(retained, bufferSize - writeIndex)
+        ringBuffer.withUnsafeMutableBufferPointer { storage in
+            let base = storage.baseAddress!
+            base.advanced(by: writeIndex).update(from: source, count: first)
+            if first < retained { base.update(from: source.advanced(by: first), count: retained - first) }
         }
+        writeIndex = (writeIndex + retained) % bufferSize
+        samplesAvailable = min(bufferSize, samplesAvailable + retained)
+        samplesSinceAnalysis += count
         guard samplesAvailable == bufferSize, samplesSinceAnalysis >= hopSize else { return (0, 0) }
         samplesSinceAnalysis %= hopSize
         didAnalyzeWindow = true
 
         // writeIndex points to the oldest sample once the ring is full.
-        for index in 0..<bufferSize {
-            analysisBuffer[index] = ringBuffer[(writeIndex + index) % bufferSize]
+        ringBuffer.withUnsafeBufferPointer { storage in
+            analysisBuffer.withUnsafeMutableBufferPointer { ordered in
+                let input = storage.baseAddress!, output = ordered.baseAddress!
+                output.update(from: input.advanced(by: writeIndex), count: bufferSize - writeIndex)
+                if writeIndex > 0 { output.advanced(by: bufferSize - writeIndex).update(from: input, count: writeIndex) }
+            }
         }
         return analyzeWindow()
     }
@@ -63,7 +87,12 @@ public final class RealtimePitchTracker: @unchecked Sendable {
         let rms = analysisBuffer.withUnsafeBufferPointer { pointer -> Float in
             guard let base = pointer.baseAddress else { return 0 }
             var value: Float = 0
+            #if canImport(Accelerate)
             vDSP_rmsqv(base, 1, &value, vDSP_Length(bufferSize))
+            #else
+            for i in 0..<bufferSize { value += base[i] * base[i] }
+            value = sqrt(value / Float(bufferSize))
+            #endif
             return value
         }
         windowPower = rms * rms
@@ -78,8 +107,15 @@ public final class RealtimePitchTracker: @unchecked Sendable {
                 // Normalization below needs every lag, even outside the search range.
                 for tau in 1...maxPeriod {
                     var difference: Float = 0
+                    #if canImport(Accelerate)
                     vDSP_vsub(base.advanced(by: tau), 1, base, 1, scratchBase, 1, vDSP_Length(n))
                     vDSP_svesq(scratchBase, 1, &difference, vDSP_Length(n))
+                    #else
+                    for i in 0..<n {
+                        let delta = base[i] - base[i + tau]
+                        difference += delta * delta
+                    }
+                    #endif
                     differenceBuffer[tau] = difference
                 }
             }

@@ -16,7 +16,8 @@ final class PerformancePlayer: ObservableObject {
     @Published private(set) var review: PerformanceReview?
     private(set) var reviewAssets: PerformanceAssets?
     @Published private(set) var message: String?
-    private(set) var trace: [(time: Double, f0: Double)] = []
+    let layout: PianoRollLayout
+    private(set) var trace = PianoRollTrace()
     private let audio = AudioEngineManager()
     private var operation: Task<Void, Never>?
     private var samples: [PitchContourPoint] = []
@@ -28,6 +29,7 @@ final class PerformancePlayer: ObservableObject {
         self.songID = songID
         self.steps = steps
         self.level = level
+        layout = PianoRollLayout(notes: song.phrases.flatMap(\.notes), pitchContour: song.pitch_contour)
     }
 
     func stop() {
@@ -37,7 +39,7 @@ final class PerformancePlayer: ObservableObject {
         stopInput()
         playback.stop()
         samples = []
-        trace = []
+        trace = PianoRollTrace()
         selected = nil
         review = nil
         reviewAssets = nil
@@ -120,6 +122,8 @@ final class PerformancePlayer: ObservableObject {
             try await Task.sleep(for: .seconds(AudioEngineManager.roomToneSeconds))
             try Task.checkCancellation()
             try await playOnce()
+            await audio.flushPitch()
+            try Task.checkCancellation()
             stopInput()
             phase = .saving
             let origin = try clock.songStart()
@@ -164,14 +168,18 @@ final class PerformancePlayer: ObservableObject {
         else { throw PerformanceError.incompatible }
         let previous = takes.dropFirst(index + 1).first { PerformanceReview.comparable(take, $0) }
         let report = try PerformanceReview(phrases: song.phrases, session: take, previous: previous)
-        let assets = try await Task.detached(priority: .userInitiated) {
-            try PracticeSessionStore().performanceAssets(take)
+        let savedLevel = take.result.keyContext.flatMap { SkillLevel(rawValue: $0.tolerance) } ?? level
+        let (assets, display) = try await Task.detached(priority: .userInitiated) { [layout, song] in
+            let assets = try PracticeSessionStore().performanceAssets(take)
+            let display = PianoRollTrace(recorded: assets.contour, layout: layout,
+                                         reference: song.pitch_contour, level: savedLevel)
+            return (assets, display)
         }.value
         try Task.checkCancellation()
         playback.stop()
         try await load(guide: false, voice: assets.voice)
         playback.setReviewTracks(voice: true, guide: false, backing: song.separation_mode != "isolated_vocal")
-        trace = assets.contour.map { ($0.t, $0.f0) }
+        trace = display
         reviewAssets = assets
         selected = take
         review = report

@@ -25,11 +25,11 @@ struct ExerciseSheet: View {
             Text(notes.map(\.note_name).joined(separator: " → ") + " · \(exercise.speed)% speed · \(Int((60 / exercise.beat).rounded())) BPM")
                 .font(.headline)
             Text(exercise.prompt)
-            TimelineView(.animation(minimumInterval: 1.0 / 60, paused: !active)) { _ in
+            RollTimeline(active: active) {
                 let now = ProcessInfo.processInfo.systemUptime
                 let time = player.start.map { min(duration, max(0, now - $0)) } ?? 0
                 VStack(alignment: .leading) {
-                    PianoRollView(notes: notes, pitchContour: [], liveUserContour: player.contour,
+                    PianoRollView(layout: player.layout, trace: player.trace,
                                   currentTime: time, visibleDuration: duration, viewportStart: 0)
                         .frame(height: 218).allowsHitTesting(false)
                     Text(player.status(at: now, notes: notes)).font(.headline).monospacedDigit()

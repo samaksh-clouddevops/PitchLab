@@ -58,65 +58,62 @@ def fast_yin(
     f0 = np.zeros(n_frames, dtype=np.float32)
     confidence = np.zeros(n_frames, dtype=np.float32)
 
-    for i in range(n_frames):
-        start = i * hop_length
-        frame = np.asarray(audio[start : start + frame_length], dtype=np.float64)
-        
-        # Energy check for silence
-        rms = np.sqrt(np.mean(frame ** 2))
-        if rms < 0.005:
+    # Only the current batch is materialized, even on a multi-hour recording.
+    windows = np.lib.stride_tricks.sliding_window_view(audio, frame_length)[::hop_length]
+    # No wraparound for lags through max_period + 1. Avoid computing unused
+    # long lags; round up to a multiple that is friendly to the FFT library.
+    fft_length = ((frame_length + max_period + 1 + 511) // 512) * 512
+    batch = 16
+    for start in range(0, n_frames, batch):
+        frames = np.asarray(windows[start:start + batch], dtype=np.float64)
+        squares = frames * frames
+        active = np.flatnonzero(np.sqrt(squares.mean(axis=1)) >= 0.005)
+        if not active.size:
             continue
-            
-        # Step 1: Difference function d_t(tau)
-        # Using correlation via FFT for high efficiency
-        n = frame_length
-        f_fft = np.fft.rfft(frame, 2 * n)
-        power_spec = f_fft * np.conj(f_fft)
-        acf = np.fft.irfft(power_spec)[:len(tau)]
+        if active.size != len(frames):
+            frames, squares = frames[active], squares[active]
+        spectrum = np.fft.rfft(frames, fft_length, axis=1)
+        acf = np.fft.irfft(spectrum * spectrum.conj(), axis=1)[:, :len(tau)]
+        energy = np.empty((len(frames), frame_length + 1))
+        energy[:, 0] = 0
+        np.cumsum(squares, axis=1, out=energy[:, 1:])
         # Match the autocorrelation's overlap: [0,n-tau) and [tau,n).
-        energy = np.concatenate(([0.0], np.cumsum(frame * frame)))
-        d = np.maximum(0, energy[n - tau] + (energy[n] - energy[tau]) - 2 * acf)
-        d[0] = 0
-        cumulative = np.cumsum(d)
+        d = energy[:, -1:-len(tau)-1:-1] + (energy[:, -1:] - energy[:, :len(tau)])
+        np.maximum(0, d - 2 * acf, out=d)
+        d[:, 0] = 0
+        cumulative = np.cumsum(d, axis=1)
         cmndf = np.divide(d * tau, cumulative, out=np.ones_like(d), where=cumulative > 0)
 
-        candidates = cmndf[min_period:max_period + 1]
-        below = np.flatnonzero(candidates < trough_threshold)
-        if len(below):
-            best_tau = min_period + int(below[0])
-            while best_tau < max_period and cmndf[best_tau + 1] < cmndf[best_tau]:
-                best_tau += 1
-
-            # A dominant second harmonic can make half a cycle look periodic.
-            # Check near twice the lag, but require both an absolute and relative
-            # improvement: clean higher notes also repeat after two cycles.
-            first = cmndf[best_tau]
-            doubled = 2 * best_tau
+        # First below-threshold point that stops descending (including plateaus).
+        candidates = cmndf[:, min_period:max_period + 1]
+        troughs = candidates < trough_threshold
+        troughs[:, :-1] &= candidates[:, :-1] <= candidates[:, 1:]
+        found = troughs.any(axis=1)
+        best = min_period + troughs.argmax(axis=1)
+        if not found.all():
+            best[~found] = min_period + candidates[~found].argmin(axis=1)
+        rows = np.arange(len(frames))
+        first = cmndf[rows, best]
+        # Preserve the second-harmonic check only for threshold-selected lags.
+        for row in np.flatnonzero(found & (first >= 0.025)):
+            doubled = 2 * best[row]
             radius = max(2, doubled // 50)
-            left = doubled - radius
-            if first >= 0.025 and left > best_tau and left <= max_period:
-                right = min(max_period, doubled + radius)
-                longer = left + int(np.argmin(cmndf[left:right + 1]))
-                value = cmndf[longer]
-                if (value <= first * 0.4 and first - value >= 0.025
-                        and value <= cmndf[longer - 1] and value <= cmndf[longer + 1]):
-                    best_tau = longer
-        else:
-            best_tau = min_period + np.argmin(candidates)
-            if cmndf[best_tau] > 0.45: # unvoiced
-                best_tau = 0
+            left, right = doubled - radius, min(max_period, doubled + radius)
+            if best[row] < left <= right:
+                curve = cmndf[row]
+                longer = left + np.argmin(curve[left:right + 1])
+                value = curve[longer]
+                if (value <= first[row] * 0.4 and first[row] - value >= 0.025
+                        and value <= curve[longer - 1] and value <= curve[longer + 1]):
+                    best[row] = longer
 
-        if best_tau > 0:
-            # Parabolic interpolation for sub-sample accuracy
-            alpha, beta, gamma = cmndf[best_tau - 1:best_tau + 2]
-            denom = 2 * (alpha - 2 * beta + gamma)
-            interp_tau = float(best_tau)
-            if denom > 1e-6:
-                interp_tau += np.clip((alpha - gamma) / denom, -0.5, 0.5)
-                
-            est_f0 = sr / interp_tau
-            if fmin <= est_f0 <= fmax:
-                f0[i] = est_f0
-                confidence[i] = max(0.0, 1.0 - cmndf[best_tau])
+        alpha, beta, gamma = (cmndf[rows, best + shift] for shift in (-1, 0, 1))
+        denom = 2 * (alpha - 2 * beta + gamma)
+        offset = np.divide(alpha - gamma, denom, out=np.zeros_like(beta), where=denom > 1e-6)
+        hz = sr / (best + np.clip(offset, -0.5, 0.5))
+        voiced = (found | (beta <= 0.45)) & (hz >= fmin) & (hz <= fmax)
+        indices = start + active[voiced]
+        f0[indices] = hz[voiced]
+        confidence[indices] = np.maximum(0, 1 - beta[voiced])
 
     return times, f0, confidence

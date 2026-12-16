@@ -33,19 +33,23 @@ def _onset_envelope(audio: np.ndarray, sample_rate: int) -> tuple[np.ndarray, fl
 
 def estimate_tempo(audio: np.ndarray, sample_rate: int) -> float:
     """Estimate quarter-note BPM by autocorrelating spectral flux."""
-    flux, frame_seconds = _onset_envelope(audio, sample_rate)
+    return _tempo(*_onset_envelope(audio, sample_rate))
+
+
+def _tempo(flux, frame_seconds):
     if len(flux) < 2:
         return 0.0
-    flux -= np.mean(flux)
+    flux = flux - np.mean(flux)
     if np.max(np.abs(flux)) < 1e-8:
         return 0.0
-    corr = np.correlate(flux, flux, mode="full")[len(flux) - 1:]
     frames_per_second = 1 / frame_seconds
     min_lag = max(1, int(frames_per_second * 60 / 200))
-    max_lag = min(len(corr) - 1, int(frames_per_second * 60 / 60))
+    max_lag = min(len(flux) - 1, int(frames_per_second * 60 / 60))
     if max_lag <= min_lag:
         return 0.0
-    lag = min_lag + int(np.argmax(corr[min_lag:max_lag + 1]))
+    # Only the 60–200 BPM window matters. Avoid quadratic full-song correlation.
+    corr = [np.sum(flux[k:] * flux[:-k]) for k in range(min_lag, max_lag + 1)]
+    lag = min_lag + int(np.argmax(corr))
     bpm = 60 * frames_per_second / lag
     return round(float(bpm), 1)
 
@@ -54,7 +58,10 @@ def estimate_beat_offset(audio: np.ndarray, sample_rate: int, bpm: float) -> flo
     """Estimate the strongest rhythmic phase in the opening 24 seconds."""
     if not np.isfinite(bpm) or bpm <= 0:
         return 0.0
-    flux, frame_seconds = _onset_envelope(audio, sample_rate)
+    return _beat_offset(*_onset_envelope(audio, sample_rate), bpm)
+
+
+def _beat_offset(flux, frame_seconds, bpm):
     if not len(flux):
         return 0.0
     period = 60.0 / bpm
@@ -115,8 +122,9 @@ def estimate_key(audio: np.ndarray, sample_rate: int) -> str:
 
 def estimate_music_context(audio: np.ndarray, sample_rate: int) -> dict:
     audio, sample_rate = _downsample(audio, sample_rate)
-    bpm = estimate_tempo(audio, sample_rate)
+    flux, seconds = _onset_envelope(audio, sample_rate)
+    bpm = _tempo(flux, seconds)
     alternate = round(bpm / 2, 1) if bpm > 100 else (round(bpm * 2, 1) if bpm > 0 else 0.0)
     beat_bpm = min(bpm, alternate) if bpm > 0 and alternate > 0 else bpm
-    offset = estimate_beat_offset(audio, sample_rate, beat_bpm)
+    offset = _beat_offset(flux, seconds, beat_bpm) if beat_bpm > 0 else 0.0
     return {"estimated_key": estimate_key(audio, sample_rate), "estimated_bpm": bpm, "alternate_bpm": alternate, "beat_offset_seconds": offset}
