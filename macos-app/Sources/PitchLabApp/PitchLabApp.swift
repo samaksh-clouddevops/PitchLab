@@ -366,7 +366,9 @@ struct ContentView: View {
         playback.setStemPlayback(vocalsEnabled: guideEnabled, instrumentalEnabled: instrumentalEnabled)
     }
 
-    var body: some View {
+    var body: some View { presentedWorkspace }
+
+    private var workspaceContent: some View {
         Group {
             switch selection {
             case .home: homeView
@@ -417,6 +419,10 @@ struct ContentView: View {
                     .help("Import an audio file (⌘O)")
             }
         }
+    }
+
+    private var workspaceLifecycle: some View {
+        workspaceContent
         .onReceive(NotificationCenter.default.publisher(for: .pitchLabImport)) { _ in importSong() }
         .task {
             refreshSavedSessions()
@@ -467,6 +473,10 @@ struct ContentView: View {
                 if isMonitoring { stopPitchCapture() }
             }
         }
+    }
+
+    private var practiceLifecycle: some View {
+        workspaceLifecycle
         .onChange(of: practiceMode) { _, mode in
             endComparison()
             playback.pause()
@@ -512,6 +522,10 @@ struct ContentView: View {
             guard let hash = analysis?.file_hash else { return }
             UserDefaults.standard.set(text, forKey: "lyrics.\(hash)")
         }
+    }
+
+    private var presentedWorkspace: some View {
+        practiceLifecycle
         .sheet(isPresented: $showOnboarding) {
             OnboardingWizardView().onDisappear { profile = UserProfileStore.shared.currentProfile }
         }

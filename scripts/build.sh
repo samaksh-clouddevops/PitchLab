@@ -11,7 +11,7 @@ APP_DIR="$DIR/dist/PitchLab.app"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
 cp "$(swift build -c release --show-bin-path)/PitchLab" "$APP_DIR/Contents/MacOS/PitchLab"
-rsync -a --include='*/' --exclude='test_*.py' --include='*.py' --exclude='*' \
+rsync -a --delete --include='*/' --exclude='test_*.py' --include='*.py' --exclude='*' \
     "$DIR/analysis-engine/" "$APP_DIR/Contents/Resources/analysis-engine/"
 cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -19,6 +19,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <key>CFBundleExecutable</key><string>PitchLab</string>
     <key>CFBundleIdentifier</key><string>com.pitchlab.PitchLab</string>
     <key>CFBundleName</key><string>PitchLab</string>
+    <key>CFBundleShortVersionString</key><string>1.6.0</string>
+    <key>CFBundleVersion</key><string>33</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>NSMicrophoneUsageDescription</key><string>PitchLab measures your singing pitch locally during practice and calibration.</string>
 </dict></plist>

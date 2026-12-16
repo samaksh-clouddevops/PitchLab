@@ -52,6 +52,9 @@ public enum LocalPythonRuntime {
         let support = try files.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
             .appendingPathComponent("PitchLab")
         var roots = [support]
+        if let documents = files.urls(for: .documentDirectory, in: .userDomainMask).first {
+            roots.append(documents.appendingPathComponent("PitchLab"))
+        }
         if let resources = Bundle.main.resourceURL { roots.insert(resources, at: 0) }
         // Include the extra .xctest/Contents/MacOS levels used by swift test.
         var parent = Bundle.main.executableURL?.deletingLastPathComponent() ?? Bundle.main.bundleURL
@@ -65,14 +68,15 @@ public enum LocalPythonRuntime {
             .first(where: { files.isReadableFile(atPath: $0.path) }) else {
             throw error("The local analysis engine is missing. Rebuild or reinstall PitchLab.")
         }
-        if let chosen = UserDefaults.standard.string(forKey: environmentKey), !chosen.isEmpty {
-            guard let python = interpreter(in: URL(fileURLWithPath: chosen)) else {
-                throw error("The Python environment at \(chosen) is missing or broken. Choose another project folder or .venv in Settings → Analysis engine.")
-            }
+        let chosen = UserDefaults.standard.string(forKey: environmentKey)
+        if let chosen, !chosen.isEmpty, let python = interpreter(in: URL(fileURLWithPath: chosen)) {
             return (python, worker)
         }
         for root in roots {
             if let python = interpreter(in: root) { return (python, worker) }
+        }
+        if let chosen, !chosen.isEmpty {
+            throw error("The Python environment at \(chosen) is missing or broken. Choose another project folder or .venv in Settings → Analysis engine.")
         }
         throw error("Python environment not found. In Settings → Analysis engine, select your PitchLab folder containing .venv, or create a Python 3.11 environment at \(support.path)/.venv. See README for setup.")
     }
