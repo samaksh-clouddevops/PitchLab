@@ -117,6 +117,8 @@ final class PerformancePlayer: ObservableObject {
             }
             try audio.startLiveInputMonitoring(channel: defaults.integer(forKey: "pitchlab.inputChannel"), recording: capture)
             phase = .recording
+            try await Task.sleep(for: .seconds(AudioEngineManager.roomToneSeconds))
+            try Task.checkCancellation()
             try await playOnce()
             stopInput()
             phase = .saving

@@ -2,11 +2,33 @@ import Foundation
 import SwiftUI
 import PitchLabCore
 
+protocol ExercisePlan: Sendable {
+    var notes: [NoteEvent] { get }
+    var duration: Double { get }
+    var beat: Double { get }
+    var complete: Bool { get }
+    var level: SkillLevel { get }
+    func reference(sampleRate: Double) -> [Float]
+    mutating func finish(_ frames: [TechniqueFrame]) -> Bool
+    mutating func retryLast()
+}
+
+extension CorrectiveExercise: ExercisePlan {
+    mutating func finish(_ frames: [TechniqueFrame]) -> Bool {
+        record(frames.map { ($0.time, $0.hz) }) != nil
+    }
+}
+
+extension TechniqueDrill: ExercisePlan {
+    mutating func finish(_ frames: [TechniqueFrame]) -> Bool { record(frames) }
+}
+
 /// Owns only the sheet's audio. A late tap callback cannot cross into a new
 /// repetition or the song, even when the sheet closes during the count-in.
 @MainActor
-final class ExercisePlayer: ObservableObject {
-    @Published private(set) var exercise: CorrectiveExercise
+final class ExercisePlayer<Plan: ExercisePlan>: ObservableObject {
+    @Published private(set) var exercise: Plan
+    private(set) var frames: [TechniqueFrame] = []
     @Published private(set) var contour: [(time: Double, f0: Double)] = []
     @Published private(set) var message: String?
     @Published private(set) var start: Double?
@@ -16,12 +38,13 @@ final class ExercisePlayer: ObservableObject {
     private var completion: Task<Void, Never>?
     private var guidance = LivePitchGuidance()
 
-    init(exercise: CorrectiveExercise) { self.exercise = exercise }
+    init(exercise: Plan) { self.exercise = exercise }
 
     func begin(practice: Bool) {
         guard start == nil, !practice || !exercise.complete else { return }
         let current = UUID()
         ticket = current
+        frames.removeAll(keepingCapacity: true)
         contour.removeAll(keepingCapacity: true)
         message = nil
         guidance = LivePitchGuidance()
@@ -37,12 +60,14 @@ final class ExercisePlayer: ObservableObject {
                 let key = AudioDeviceManager.timingKey(input: input, output: output)
                 let timing = PracticeCaptureTiming(milliseconds: defaults.integer(forKey: key))
                 let notes = exercise.notes
-                audio.onLivePitchSampleDetected = { [weak self] hz, confidence, sample in
-                    guard hz.isFinite, hz > 0, confidence >= 0.65 else { return }
+                audio.onExerciseSample = { [weak self] hz, confidence, sample, power in
+                    guard hz.isFinite, hz > 0, confidence.isFinite, confidence >= 0.65 else { return }
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.ticket == current, let start = self.start,
                               let time = timing.songTime(sample: sample, anchorHost: start, anchorMedia: 0,
                                                          rate: 1, startedAt: start, end: duration) else { return }
+                        self.frames.append(TechniqueFrame(time: time, hz: Double(hz), power: Double(power),
+                                                          confidence: Double(confidence)))
                         self.contour.append((time, Double(hz)))
                         let cue = PitchScorer.guidance(at: time, userHz: Double(hz), notes: notes,
                                                        reference: [], tolerance: self.exercise.level, matchOctaves: false)
@@ -54,7 +79,7 @@ final class ExercisePlayer: ObservableObject {
                 tail = max(0, Double(timing.milliseconds) / 1000) + 0.1
             } else {
                 try audio.selectMetronomeOutputDevice(uniqueID: output)
-                anchor = try audio.previewExercise(exercise)
+                anchor = try audio.previewTones(render: exercise.reference)
                 tail = 0
             }
         } catch {
@@ -70,12 +95,12 @@ final class ExercisePlayer: ObservableObject {
             guard let self, ticket == current else { return }
             stop()
             guard practice else { return }
-            let speed = exercise.speed
-            if exercise.record(contour) == nil {
-                message = "Not counted. Check your microphone and sing at least 60% of each bar."
-            } else if speed != exercise.speed {
+            if !exercise.finish(frames) {
+                message = "Not counted. Check the mic and sustain each bar, including its start and end."
+            } else if duration != exercise.duration {
                 // The previous trace no longer shares this roll's time axis.
                 contour.removeAll()
+                frames.removeAll()
             }
         }
     }
@@ -85,7 +110,7 @@ final class ExercisePlayer: ObservableObject {
         completion?.cancel()
         completion = nil
         audio.stop()
-        audio.onLivePitchSampleDetected = nil
+        audio.onExerciseSample = nil
         audio.stopMetronome()
         listening = false
         start = nil
@@ -95,12 +120,13 @@ final class ExercisePlayer: ObservableObject {
         guard start == nil else { return }
         exercise.retryLast()
         contour.removeAll()
+        frames.removeAll()
         message = nil
     }
 
     func status(at now: Double, notes: [NoteEvent]) -> String {
         guard let start else {
-            return exercise.complete ? "Ready to retest the song." : "Two visual beats, then follow the bars. Practice is unaccompanied."
+            return exercise.complete ? "Set complete." : "Two visual beats, then follow the bars. Practice is unaccompanied."
         }
         let elapsed = max(0, now - start)
         let action = listening ? "Sing" : "Listen"

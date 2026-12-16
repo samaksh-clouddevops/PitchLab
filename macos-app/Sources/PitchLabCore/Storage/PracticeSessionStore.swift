@@ -73,10 +73,79 @@ public final class PracticeSessionStore: @unchecked Sendable {
             );
             CREATE INDEX IF NOT EXISTS practice_sessions_date ON practice_sessions(created_at DESC);
             CREATE INDEX IF NOT EXISTS practice_sessions_song_date ON practice_sessions(file_hash, created_at DESC);
+            CREATE TABLE IF NOT EXISTS technique_sets (
+                id TEXT PRIMARY KEY NOT NULL, target TEXT NOT NULL,
+                created_at REAL NOT NULL, measurements TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS technique_target_date ON technique_sets(target, created_at DESC);
+            CREATE INDEX IF NOT EXISTS technique_date ON technique_sets(created_at DESC);
             """)
     }
 
     deinit { if let database { sqlite3_close(database) } }
+
+    // Drills must never appear in song scores, mastery or daily practice counts.
+    public func saveTechniqueSet(_ drill: TechniqueDrill) throws {
+        guard drill.complete else { throw PracticeSessionStoreError.write("Finish three repetitions first.") }
+        let json = String(decoding: try JSONEncoder().encode(SavedTechniqueSet(drill)), as: UTF8.self)
+        lock.lock(); defer { lock.unlock() }
+        var statement: OpaquePointer?
+        let sql = "INSERT INTO technique_sets (id, target, created_at, measurements) VALUES (?, ?, ?, ?);"
+        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+            throw PracticeSessionStoreError.statement("Could not prepare technique history.")
+        }
+        defer { sqlite3_finalize(statement) }
+        bind(drill.id.uuidString, to: 1, in: statement)
+        bind(drill.historyKey, to: 2, in: statement)
+        sqlite3_bind_double(statement, 3, Date().timeIntervalSince1970)
+        bind(json, to: 4, in: statement)
+        guard sqlite3_step(statement) == SQLITE_DONE else { throw PracticeSessionStoreError.write("Could not save technique set.") }
+    }
+
+    public func previousTechniqueSet(for drill: TechniqueDrill) throws -> (date: Date, results: [TechniqueMeasurement])? {
+        lock.lock(); defer { lock.unlock() }
+        var statement: OpaquePointer?
+        let sql = "SELECT created_at, measurements FROM technique_sets WHERE target = ? AND id != ? ORDER BY created_at DESC, rowid DESC LIMIT 1;"
+        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+            throw PracticeSessionStoreError.statement("Could not prepare technique history.")
+        }
+        defer { sqlite3_finalize(statement) }
+        bind(drill.historyKey, to: 1, in: statement)
+        bind(drill.id.uuidString, to: 2, in: statement)
+        let step = sqlite3_step(statement)
+        if step == SQLITE_DONE { return nil }
+        guard step == SQLITE_ROW, let json = text(statement, column: 1) else {
+            throw PracticeSessionStoreError.statement("Could not read technique history.")
+        }
+        let date = Date(timeIntervalSince1970: sqlite3_column_double(statement, 0))
+        let data = Data(json.utf8)
+        if let set = try? JSONDecoder().decode(SavedTechniqueSet.self, from: data) { return (date, set.results) }
+        // Earlier Studio builds saved just the repetitions, without the originating take.
+        return (date, try JSONDecoder().decode([TechniqueMeasurement].self, from: data))
+    }
+
+    func techniqueHistory(after: Date, through: Date, limit: Int) throws -> [SavedTechniqueSet] {
+        lock.lock(); defer { lock.unlock() }
+        var statement: OpaquePointer?
+        let sql = "SELECT measurements FROM technique_sets WHERE created_at > ? AND created_at <= ? ORDER BY created_at DESC, rowid DESC LIMIT ?;"
+        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+            throw PracticeSessionStoreError.statement("Could not prepare Studio history.")
+        }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_double(statement, 1, after.timeIntervalSince1970)
+        sqlite3_bind_double(statement, 2, through.timeIntervalSince1970)
+        sqlite3_bind_int64(statement, 3, Int64(limit))
+        var sets: [SavedTechniqueSet] = []
+        while true {
+            let step = sqlite3_step(statement)
+            if step == SQLITE_DONE { return sets }
+            guard step == SQLITE_ROW else { throw PracticeSessionStoreError.statement("Could not read Studio history.") }
+            guard let json = text(statement, column: 0),
+                  let set = try? JSONDecoder().decode(SavedTechniqueSet.self, from: Data(json.utf8)),
+                  set.results.count == 3 else { continue }
+            sets.append(set)
+        }
+    }
 
     @discardableResult
     public func save(songName: String, fileHash: String, phraseName: String, result: ScoreResult) throws -> PracticeSession {

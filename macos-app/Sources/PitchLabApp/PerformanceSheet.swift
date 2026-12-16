@@ -41,6 +41,7 @@ struct PerformanceSheet: View {
                     PerformanceTimeline(playback: player.playback, song: player.song, trace: player.trace,
                                         recording: false, hideCues: false).id(take.id)
                     PerformanceReportView(take: take, report: report, song: player.song, assets: assets, playback: player.playback,
+                        isLatest: !player.takes.contains { $0.createdAt > take.createdAt && PerformanceReview.comparable($0, take) },
                         compare: { player.review($0) }, practice: { index in
                             player.stop()
                             practice(player.song.phrases[index])
@@ -123,12 +124,18 @@ private struct PerformanceTimeline: View {
     var body: some View {
         let time = playback.currentTime
         if !hideCues {
-            PianoRollView(notes: song.notes, pitchContour: song.pitch_contour, liveUserContour: visibleTrace(time),
-                          currentTime: time, visibleDuration: 9, onSeek: { playback.seek(to: $0) })
-                .frame(height: recording ? 300 : 176).allowsHitTesting(!recording)
+            TimelineView(.animation(minimumInterval: 1.0 / 60, paused: !playback.isPlaying)) { _ in
+                let position = playback.displayTime()
+                PianoRollView(notes: song.notes, pitchContour: song.pitch_contour, liveUserContour: visibleTrace(position),
+                              currentTime: position, visibleDuration: 9, onSeek: { playback.seek(to: $0) })
+            }
+            .frame(height: recording ? 300 : 176).allowsHitTesting(!recording)
         }
         HStack {
-            if recording { ProgressView(value: min(time, playback.duration), total: playback.duration) }
+            if recording {
+                if !playback.isPlaying && time == 0 { Text("Measuring room noise · stay quiet") }
+                ProgressView(value: min(time, playback.duration), total: playback.duration)
+            }
             else {
                 Button(playback.isPlaying ? "Pause" : "Play") {
                     if playback.isPlaying { playback.pause() } else { playback.play(range: 0...playback.duration) }
@@ -171,10 +178,14 @@ private struct PerformanceReportView: View {
     let song: SongAnalysis
     let assets: PerformanceAssets
     let playback: PracticePlaybackController
+    let isLatest: Bool
     let compare: (PracticeSession) -> Void
     let practice: (Int) -> Void
     @State private var showingExpression = false
     @State private var expression: PerformanceExpression?
+    @State private var retests: [TechniqueRetest] = []
+    @State private var studio: PerformanceExpression.Phrase?
+    @State private var returnPhrase: Int?
 
     var body: some View {
         Picker("Review", selection: $showingExpression) {
@@ -183,14 +194,34 @@ private struct PerformanceReportView: View {
         }.pickerStyle(.segmented).labelsHidden()
         if showingExpression {
             if let expression {
-                ExpressionReviewView(report: expression, play: { time in
+                ExpressionReviewView(report: expression, retests: retests, play: { time in
                     playback.play(range: 0...playback.duration, from: time)
-                }, practice: practice)
+                }, practice: practice, studio: { phrase in
+                    playback.pause()
+                    studio = phrase
+                })
+                .sheet(item: $studio, onDismiss: {
+                    if let index = returnPhrase {
+                        returnPhrase = nil
+                        practice(index)
+                    }
+                }) { phrase in
+                    if let context = take.result.keyContext {
+                        TechniqueStudio(song: song, review: phrase, context: context,
+                                        baselineID: isLatest ? take.id : nil, previous: report.previous) {
+                            returnPhrase = phrase.id
+                        }
+                    }
+                }
             } else {
                 ProgressView("Comparing the two voices on this Mac…")
                     .task {
-                        let report = try? await PerformanceExpression.analyze(song: song, assets: assets)
-                        if !Task.isCancelled { expression = report }
+                        let result = try? await PerformanceExpression.review(song: song, assets: assets,
+                                                                             take: take, previous: report.previous)
+                        if !Task.isCancelled, let result {
+                            retests = result.retests
+                            expression = result.expression
+                        }
                     }
             }
         } else {

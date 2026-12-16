@@ -3,20 +3,43 @@ import PitchLabCore
 
 struct ExpressionReviewView: View {
     let report: PerformanceExpression
+    let retests: [TechniqueRetest]
     let play: (Double) -> Void
     let practice: (Int) -> Void
+    let studio: (PerformanceExpression.Phrase) -> Void
 
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 10) {
                 Text("Compare how you shape each phrase. These estimates don't change your score. Missing measurements mean there wasn't enough clear evidence.")
                     .foregroundStyle(.secondary)
+                if !retests.isEmpty {
+                    Text("After Technique Studio · previous performance → this take").font(.headline)
+                    Text("Same song settings and practiced notes. Changes may have other causes. Pitch gaps can also be tracking dropouts.")
+                    ForEach(retests) { item in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Phrase \(item.phrase + 1) · \(item.kind.rawValue) · \(item.notes)").bold()
+                                replay(item.start)
+                                Button("Practice phrase") { practice(item.phrase) }
+                            }
+                            if let coverage = item.coverage {
+                                Text(String(format: "In-tune coverage %.1f%% → %.1f%% (%+.1f points)",
+                                            coverage.before, coverage.after, coverage.after - coverage.before))
+                            } else { Text("Need at least 60% pitch coverage on each practiced note in both takes.") }
+                            if let metric = item.technique {
+                                Text(techniqueLabel(item.kind) + String(format: ": %.1f → %.1f · lower is closer", metric.before, metric.after))
+                            } else { Text("Not enough matching evidence for the technique measurement.").foregroundStyle(.secondary) }
+                        }
+                    }
+                }
                 ForEach(report.phrases) { phrase in
                     Divider()
                     HStack {
                         Text("Phrase \(phrase.id + 1)").font(.headline)
                         replay(phrase.start)
                         Spacer()
+                        Button("Technique Studio…") { studio(phrase) }
                         Button("Practice phrase") { practice(phrase.id) }
                     }
                     if let dynamics = phrase.dynamics {
@@ -35,6 +58,15 @@ struct ExpressionReviewView: View {
                     }
                 }
             }.font(.callout).frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func techniqueLabel(_ kind: TechniqueDrill.Kind) -> String {
+        switch kind {
+        case .steady: "Drift difference from reference (¢)"
+        case .landing: "Second note entry error (¢)"
+        case .legato: "Longest pitch gap ≥120 ms (ms)"
+        case .swell: "Phrase volume contrast difference (dB)"
         }
     }
 

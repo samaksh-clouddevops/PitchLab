@@ -196,10 +196,10 @@ public struct PianoRollView: View {
             for note in notes {
                 guard (minMidi...maxMidi).contains(note.midi_note) else { continue }
                 let x = timeToX(time: note.start_time, width: canvasSize.width)
-                let width = CGFloat(note.duration / visibleDuration) * canvasSize.width
+                let width = timeToX(time: note.end_time, width: canvasSize.width) - x
                 guard x + width >= 0, x <= canvasSize.width else { continue }
                 let y = midiToY(midi: Double(note.midi_note), height: canvasSize.height)
-                let rect = CGRect(x: x + 1, y: y + rowHeight * 0.12, width: max(2, width - 2), height: rowHeight * 0.76)
+                let rect = CGRect(x: x, y: y - rowHeight * 0.38, width: max(1, width), height: rowHeight * 0.76)
                 let shape = Path(roundedRect: rect, cornerRadius: min(4, rowHeight * 0.2))
                 let active = currentTime >= note.start_time && currentTime < note.end_time
                 context.fill(shape, with: .color(Color.accentColor.opacity(active ? 0.42 : 0.24)))
@@ -282,6 +282,7 @@ public struct PianoRollView: View {
             var path = Path()
             var started = false
             var previousTime: Double?
+            var previousMidi: Double?
             for point in liveUserContour {
                 let midi = point.f0 > 0 ? 69 + 12 * log2(point.f0 / 440) : -1
                 guard point.f0 > 0, (Double(minMidi)...Double(maxMidi)).contains(midi) else {
@@ -291,10 +292,13 @@ public struct PianoRollView: View {
                 }
                 let x = timeToX(time: point.time, width: canvasSize.width)
                 let y = midiToY(midi: midi, height: canvasSize.height)
-                if let previousTime, point.time < previousTime || point.time - previousTime > 0.08 { started = false }
+                if let previousTime, point.time <= previousTime || point.time - previousTime > 0.06 { started = false }
+                // Don't draw a fictitious slide through every intervening note.
+                if let previousMidi, abs(midi - previousMidi) > 1.5 { started = false }
                 if !started { path.move(to: CGPoint(x: x, y: y)); started = true }
                 else { path.addLine(to: CGPoint(x: x, y: y)) }
                 previousTime = point.time
+                previousMidi = midi
             }
             let liveColor = Color(red: 0.08, green: 0.62, blue: 0.39)
             context.stroke(path, with: .color(liveColor), style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
@@ -302,7 +306,7 @@ public struct PianoRollView: View {
             // A live point makes the user's current pitch visible even when it
             // closely follows and overlaps the original vocal contour.
             if let point = liveUserContour.last,
-               abs(currentTime - point.time) <= 0.18,
+               abs(currentTime - point.time) <= 0.12,
                point.time >= windowStart, point.time <= windowStart + visibleDuration {
                 let midi = 69 + 12 * log2(point.f0 / 440)
                 if (Double(minMidi)...Double(maxMidi)).contains(midi) {
@@ -346,7 +350,7 @@ public struct PianoRollView: View {
     }
 
     private func midiToY(midi: Double, height: CGFloat) -> CGFloat {
-        let normalized = (midi - Double(minMidi)) / Double(maxMidi - minMidi + 1)
+        let normalized = (midi - Double(minMidi) + 0.5) / Double(maxMidi - minMidi + 1)
         return height * CGFloat(1 - normalized)
     }
 

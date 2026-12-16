@@ -2,7 +2,7 @@ import SwiftUI
 import PitchLabCore
 
 struct ExerciseSheet: View {
-    @StateObject private var player: ExercisePlayer
+    @StateObject private var player: ExercisePlayer<CorrectiveExercise>
     @Environment(\.dismiss) private var dismiss
     let retest: (CorrectiveExercise) -> Void
 

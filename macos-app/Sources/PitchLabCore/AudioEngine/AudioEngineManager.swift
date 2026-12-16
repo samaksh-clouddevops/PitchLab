@@ -44,6 +44,9 @@ public struct MetronomeBeatClock: Sendable {
 }
 
 public final class AudioEngineManager: NSObject, @unchecked Sendable {
+    /// Allow the input device to start, then measure the room before playback.
+    /// Exercises already have a longer silent count-in.
+    public static let roomToneSeconds = 0.4
     private var engine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
     private var captureEngine: AVAudioEngine?
@@ -56,6 +59,8 @@ public final class AudioEngineManager: NSObject, @unchecked Sendable {
     public var onLivePitchDetected: (@Sendable (Float, Float) -> Void)?
     /// Timestamped callback for timeline rendering and capture-aligned contours.
     public var onLivePitchSampleDetected: (@Sendable (Float, Float, Double) -> Void)?
+    /// Same calibrated time source, with the power of the tracker's pitch window.
+    public var onExerciseSample: (@Sendable (Float, Float, Double, Float) -> Void)?
     
     private var isCaptureRunning = false
     
@@ -165,10 +170,14 @@ public final class AudioEngineManager: NSObject, @unchecked Sendable {
     /// Reuse the selected click output for a listen-only exercise. The entire
     /// pattern is scheduled as one buffer, not triggered by UI refreshes.
     public func previewExercise(_ exercise: CorrectiveExercise) throws -> Double {
+        try previewTones(render: exercise.reference)
+    }
+
+    public func previewTones(render: (Double) -> [Float]) throws -> Double {
         let (engine, player) = try setupMetronomeEngine()
         player.stop()
         let format = player.outputFormat(forBus: 0)
-        let samples = exercise.reference(sampleRate: format.sampleRate)
+        let samples = render(format.sampleRate)
         guard !samples.isEmpty, !format.isInterleaved, format.channelCount > 0,
               let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)),
               let channels = buffer.floatChannelData else {
@@ -234,7 +243,10 @@ public final class AudioEngineManager: NSObject, @unchecked Sendable {
         let tracker = RealtimePitchTracker(sampleRate: Float(sampleRate), bufferSize: max(2048, Int(sampleRate * 0.04)))
         let detected = onLivePitchDetected
         let timestamped = onLivePitchSampleDetected
-        inputNode.installTap(onBus: 0, bufferSize: timestamped == nil ? 2048 : 1024, format: inputFormat) { buffer, time in
+        let exercise = onExerciseSample
+        let dense = timestamped != nil || exercise != nil
+        let gate = LiveVoiceGate(roomUntil: ProcessInfo.processInfo.systemUptime + Self.roomToneSeconds)
+        inputNode.installTap(onBus: 0, bufferSize: dense ? 1024 : 2048, format: inputFormat) { buffer, time in
             guard let channelData = buffer.floatChannelData, buffer.frameLength > 0 else { return }
             let callback = ProcessInfo.processInfo.systemUptime
             let frameLength = Int(buffer.frameLength)
@@ -246,13 +258,18 @@ public final class AudioEngineManager: NSObject, @unchecked Sendable {
                 frames: frameLength, window: tracker.bufferSize, sampleRate: sampleRate)
             // Core Audio can supply a larger tap than requested. Keep the practice
             // contour dense without changing the onboarding callback cadence.
-            let chunk = timestamped == nil ? frameLength : tracker.bufferSize / 2
+            let chunk = dense ? tracker.bufferSize / 2 : frameLength
             for offset in stride(from: 0, to: frameLength, by: chunk) {
                 let count = min(chunk, frameLength - offset)
                 let (f0, conf) = tracker.process(samples: channelData[index].advanced(by: offset), count: count)
                 let remaining = frameLength - offset - count
                 if remaining == 0 { detected?(f0, conf) }
-                timestamped?(f0, conf, lastCenter - Double(remaining) / sampleRate)
+                guard dense, tracker.didAnalyzeWindow else { continue }
+                let center = lastCenter - Double(remaining) / sampleRate
+                gate.observe(.init(hz: f0, confidence: conf, time: center, power: tracker.windowPower)) { sample in
+                    timestamped?(sample.hz, sample.confidence, sample.time)
+                    exercise?(sample.hz, sample.confidence, sample.time, sample.power)
+                }
             }
         }
         

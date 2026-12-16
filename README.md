@@ -31,6 +31,8 @@ These packages cover isolated vocal imports and tests. For **mixed songs**, also
 
 **Practice:** Settings lets you select an input channel, override the profile's pitch tolerance, or accept matching notes in different octaves. Match and Sing Along mute the guide unless you confirm headphones. Pitch follows the recording; timing is graded before alignment. Phrase length is set at import to the shorter of 12 seconds or 75% of calibrated breath duration.
 
+**Live pitch:** Stay quiet during the brief room-noise check (0.4 seconds) before playback. Exercises use their silent count-in. PitchLab waits for several consistent pitch readings above the room level, then draws them at their original times. It doesn't distinguish every instrument from a voice. If a line appears while you're silent, try headphones or mute Instrumental and check the selected microphone channel. Microphone timing correction changes your trace, not the reference notes or audio playback.
+
 ### Practice in a different key
 
 1. Between takes, click the musical note beside the song title. Adjust the key in semitones (−4 to +4). **Preview vocal** auditions the selected phrase without changing the score or playhead. A calibrated Vocal Profile can suggest the smallest shift that fits both ends of the recorded range. If none fits, check the low and high notes yourself.
@@ -101,6 +103,29 @@ Choose **Practice → Performance… → Review → Expression** for a saved tak
 
 PitchLab uses the saved recording and current-key vocal stem locally, without starting the microphone. Short or unclear passages may not have enough evidence for all measurements.
 
+### Technique Studio
+
+In a saved performance's **Review → Expression**, choose **Technique Studio…** next to a phrase. This pauses review playback. The studio uses that phrase's pitches in the recorded key, filtered to your calibrated comfort range when available. If you haven't calibrated, choose only pitches that feel easy. Stop if uncomfortable.
+
+- **Steady vowel:** Hold one note for three seconds. Compare the early and late pitch centers. Natural vibrato is optional; its rate and depth only appear when clear.
+- **Build and fade:** Keep the pitch steady while getting a little louder, then softer. Compare the two signed dB changes. Keep the microphone still; automatic gain can distort this comparison.
+- **Interval landing:** For jumps of at least two semitones, check how far above (+) or below (−) the second pitch you started.
+- **Connected notes:** Link adjacent pitches on one vowel. Gaps in detected pitch can also be tracking dropouts.
+
+**Hear demo** plays synthesized tones without using the microphone. **Practice · Mic on** starts a two-beat visual count-in, then listens without accompaniment. The pitch roll shows your trace and **Level** shows voiced volume relative to the loudest window so far. Rest between repetitions; **Retry last** replaces the last result.
+
+Compare your first and third repetitions. **Save set** stores measurements only in local SQLite, separate from song scores and recordings. The next matching drill shows the last repetition of the previous saved set. **Practice phrase** returns to Match without starting the microphone. To compare actual performances, record another full take with the same settings. Studio does not record audio or give mastery credit.
+
+### Vocal Coach and song retests
+
+Open **Progress → Vocal Coach** for a rolling comparison of the last seven local calendar days (including today) with the seven before them. Pitch, timing and voiced coverage use the last eligible take per day and give each matching target equal weight. The coach checks up to 500 saved takes. It excludes loops, guided comparisons, incomplete takes, octave matching, mixed speeds and missing settings. Personal bests are within this history window; consistency is the spread of the last two to five daily finishes on the same target.
+
+**Your practice plan** prioritizes exercises that recur on different days and across different songs. **Prepare** opens the saved phrase in Lesson at the suggested speed without starting playback or the mic. Check the key, tolerance and headphone settings. Speed increases require two comfortable days at goal. A discomfort report today pauses recommendations. Rest whenever you need to.
+
+For an **after-practice comparison**, open the latest matching full performance, choose **Expression → Technique Studio**, and save a complete set. Record another full performance using the same import, key, guide and pitch tolerance. Open **Expression** on the new take. You'll see the practiced notes' in-tune coverage alongside drift, entry error, connected-note gaps or phrase volume contrast when measurable. Gains and losses show what changed, not what caused it. A Match phrase alone is not a full performance retest.
+
+The Studio section in Progress compares three-repetition medians from the latest matching sets within 200 saved sets. New sets store target information and, when eligible, the source performance ID with the measurements. Older sets remain readable in Studio but can't be linked retrospectively. No new audio is saved by the coach.
+
 ### Recurring difficulties in Lesson
 
 PitchLab checks the latest 200 saved records for this recording. It compares the same note occurrence, selection, key, speed, mode and tolerance. Ordinary takes and completed guided comparisons have separate histories. A difficulty must occur in a majority of the last three to five comparable assessments, including at least one of the latest two. Retests don't count as new assessments, and repeating the final comparison step doesn't create another group.
@@ -158,8 +183,8 @@ From the repository root, run `bash scripts/test.sh`, then `bash scripts/build.s
 1. Import `shared/fixtures/stepped_melody_c_major.wav` with **Isolated vocal** selected. Quit, reopen the app, and play the saved entry from **Songs**.
 2. With the local Demucs checkpoint installed, import a mixed song. In **Listen**, switch between vocals only, backing only, and both tracks. Both switches on should play the original mix without doubling the volume or restarting the phrase.
 3. In **Match**, check that the guide stays muted until headphones are confirmed. Select the microphone channel in Settings and sing a phrase to check live pitch and scoring.
-4. On a multi-phrase song, jump between phrases 1, 2 and a later phrase during playback. Check the playhead at normal and reduced speed, including a backward jump and repeat. Sing two repeats, then quit and relaunch. Verify that **Progress** lists both takes once, and **Continue practicing** restores the last selected phrase.
-5. Sing below and above the target in **Match**, then stop singing. Check that the correction changes direction and disappears on silence. A fully silent take should show microphone guidance without creating a history entry.
+4. On a multi-phrase song, jump between phrases 1, 2 and a later phrase during playback. Check the first note and subsequent changes against the playhead at 100% and 65%, including a backward jump and repeat. Check that the next phrase doesn't leak past the end. Sing two repeats, then quit and relaunch. Verify that **Progress** lists both takes once, and **Continue practicing** restores the last selected phrase.
+5. In **Match**, use headphones and stay quiet through the noise check and a whole pass. Verify no green trace or saved score. Repeat with the backing muted. Then sing quietly, jump an octave and stop. Check the line follows the sung pitch, the live dot and guidance disappear on silence, and the first sung note hasn't shifted later.
 6. Pause a repeat and click two different note results in quick succession. Check the second preview replaces the first, the playhead stays put and the preview stops before resuming microphone capture. Verify **Try again** starts at the selected phrase, not the preview position.
 7. Compare a saved song with a fresh import of the same recording. Check low and high voices, a real octave leap, sustained vibrato and closely spaced notes. Listen across phrase boundaries to check the cuts against audible pauses. In **Match**, disable octave matching and compare the live pitch with the guide using headphones.
 8. Verify a correction survives relaunch, changes with the selected device pair and resets independently. Test a known input at normal and 80% speed: +100 ms should shift the trace earlier by 100 and 80 ms of song time respectively. Check the last note on repeat. Seek or pause just after the audio ends and verify no old completion restarts playback or saves an extra take.

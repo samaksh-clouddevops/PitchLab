@@ -734,7 +734,7 @@ struct ContentView: View {
                         Image(systemName: "headphones").foregroundStyle(PitchLabDesign.warmAction)
                         Toggle("I'm using headphones — allow guide vocals", isOn: $headphonesConfirmed)
                         .disabled(controlledPractice)
-                        Text(headphonesConfirmed ? "Keep playback out of the microphone." : "Guide muted to prevent scoring the recording.")
+                        Text(headphonesConfirmed ? "Keep playback out of the microphone." : "Guide muted. Use headphones or mute Instrumental to keep backing out of the mic.")
                             .font(PitchLabDesign.TypeStyle.caption).foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -743,16 +743,23 @@ struct ContentView: View {
                     .padding(.horizontal, 18).padding(.bottom, 7)
                 }
                 HStack(spacing: 0) {
-                    PianoRollView(
-                        notes: selectedPracticePhrases.flatMap(\.notes),
-                        pitchContour: analysis.pitch_contour,
-                        techniqueMarkers: analysis.technique_markers ?? [],
-                        liveUserContour: visibleLiveContour,
-                        currentTime: playback.currentTime,
-                        visibleDuration: rollingViewport ? 12 : phraseViewportDuration,
-                        viewportStart: rollingViewport ? nil : selectedPracticePhrases.first?.start_time,
-                        onSeek: seekInSong
-                    )
+                    let phrases = selectedPracticePhrases
+                    let notes = phrases.flatMap(\.notes)
+                    let rolling = rollingViewport
+                    let span = rolling ? 12 : phraseViewportDuration
+                    let trace = visibleLiveContour
+                    TimelineView(.animation(minimumInterval: 1.0 / 60, paused: !playback.isPlaying)) { _ in
+                        PianoRollView(
+                            notes: notes,
+                            pitchContour: analysis.pitch_contour,
+                            techniqueMarkers: analysis.technique_markers ?? [],
+                            liveUserContour: trace,
+                            currentTime: playback.displayTime(),
+                            visibleDuration: span,
+                            viewportStart: rolling ? nil : phrases.first?.start_time,
+                            onSeek: seekInSong
+                        )
+                    }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     Divider()
                     VStack(spacing: 0) {
@@ -866,6 +873,14 @@ struct ContentView: View {
     }
 
     @ViewBuilder private var microphoneCue: some View {
+        if isPreparingPlayback {
+            Label("Measuring room noise · stay quiet", systemImage: "mic")
+        } else {
+            guidanceCue
+        }
+    }
+
+    @ViewBuilder private var guidanceCue: some View {
         let state = playback.isAdvancing ? liveGuidance.state(at: ProcessInfo.processInfo.systemUptime) : .waiting
         switch state {
         case .waiting:
@@ -1363,13 +1378,21 @@ struct ContentView: View {
                 importError = error.localizedDescription
                 return
             }
-            guard comparisonID == comparison?.id, selection == .practice, self.analysis?.vocal_stem == analysis.vocal_stem,
-                  let first = selectedPracticePhrases.first,
-                  let last = selectedPracticePhrases.last else { return }
+            guard comparisonID == comparison?.id, selection == .practice, self.analysis?.vocal_stem == analysis.vocal_stem else { return }
             applyTracks()
             if practiceMode == .listen {
                 stopPitchCapture()
-            } else if !isMonitoring, !startPitchCapture() {
+            } else if !isMonitoring {
+                guard startPitchCapture() else { return }
+                let attempt = captureID
+                try? await Task.sleep(for: .seconds(AudioEngineManager.roomToneSeconds))
+                guard captureID == attempt, isMonitoring else { return }
+            }
+            // Selection or mode can change while loading tracks or measuring the room.
+            guard !Task.isCancelled, selection == .practice, comparisonID == comparison?.id,
+                  self.analysis?.vocal_stem == analysis.vocal_stem,
+                  let first = selectedPracticePhrases.first, let last = selectedPracticePhrases.last else {
+                stopPitchCapture()
                 return
             }
             if metronomeEnabled {
@@ -1513,6 +1536,8 @@ struct ContentView: View {
                 Button("Go to Practice", systemImage: "waveform") { selection = analysis == nil ? .library : .practice }
                     .buttonStyle(.bordered).tint(PitchLabDesign.secondaryAction)
             }
+            VocalCoachView(revision: rangeRevision, prepare: prepareCoaching)
+                .disabled(dailyBusy || controlledPractice || preparingKey)
             if !savedSessions.isEmpty {
                 RangeProgressView(rate: playback.rate, level: practiceLevel, revision: rangeRevision)
                 Text("Practice history").font(PitchLabDesign.TypeStyle.section).padding(.top, 6)
@@ -1726,7 +1751,17 @@ struct ContentView: View {
         catch { importErrorTitle = "Could not read Songs"; importError = error.localizedDescription }
     }
 
-    private func openSong(_ id: UUID) {
+    private func prepareCoaching(_ plan: VocalCoachReport.Plan) {
+        guard !dailyBusy, !controlledPractice, !preparingKey else { return }
+        guard !matchOctaves, plan.context.tolerance == practiceLevel.rawValue else {
+            importErrorTitle = "Different scoring settings"
+            importError = "In Settings, turn off other-octave matching and choose ±\(Int(plan.context.tolerance))¢ for this target."
+            return
+        }
+        openSong(plan.context.songID, coaching: plan)
+    }
+
+    private func openSong(_ id: UUID, coaching: VocalCoachReport.Plan? = nil) {
         guard !isAnalyzing, !isPreparingPlayback else { return }
         isPreparingPlayback = true
         Task {
@@ -1734,6 +1769,23 @@ struct ContentView: View {
             do {
                 let song = try await Task.detached { try SongLibrary().open(id) }.value
                 await activate(song, id: id)
+                if let coaching {
+                    let context = coaching.context
+                    guard keySteps == context.steps, song.file_hash == coaching.take.fileHash,
+                          let phrase = analysis?.phrases.first(where: { $0.id == context.phrases.first }),
+                          phrase.notes.sorted(by: { $0.start_time < $1.start_time }).map(\.id) == coaching.take.result.noteResults.map(\.id),
+                          let mode = PracticeMode(rawValue: context.mode) else {
+                        importErrorTitle = "Practice target changed"
+                        importError = "Check the song and practice key before retrying this plan. No practice started."
+                        return
+                    }
+                    practiceMode = mode
+                    practiceSidebarTab = .lesson
+                    repeatsPhrase = false
+                    phrasesPerPractice = 1
+                    playback.setRate(coaching.rate)
+                    selectPhrase(phrase.id)
+                }
             } catch { importErrorTitle = "Could not open song"; importError = error.localizedDescription }
         }
     }

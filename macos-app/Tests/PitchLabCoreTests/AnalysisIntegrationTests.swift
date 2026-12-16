@@ -35,6 +35,26 @@ struct AnalysisIntegrationTests {
         #expect(clock.time == 0)
     }
 
+    @Test("A delayed UI tick never adds an offset after a phrase switch or repeat")
+    func displayAtRenderTime() {
+        var clock = PhrasePlaybackClock()
+        for start in [0.25, 12.375, 127.625, 12.375, 12.375] {
+            let end = start + 4
+            let ticket = clock.beginSeek(to: start, play: true)
+            #expect(clock.displayTime(mediaTime: 134, end: end) == start)
+            _ = clock.finishSeek(ticket, finished: true)
+            clock.update(mediaTime: start + 0.05)
+            for rate in [0.65, 0.8, 1.0] {
+                let media = start + 0.25 * rate
+                #expect(clock.displayTime(mediaTime: media, end: end) == media)
+            }
+            #expect(clock.displayTime(mediaTime: end + 0.2, end: end) == end)
+            #expect(clock.displayTime(mediaTime: .nan, end: end) == clock.time)
+            clock.pause()
+            #expect(clock.displayTime(mediaTime: end, end: end) == clock.time)
+        }
+    }
+
     @Test("Worker progress survives arbitrary byte splits and the final error survives EOF")
     func splitMessages() {
         let json = #"{"stage":"pitch","message":"Mélodie"}"#

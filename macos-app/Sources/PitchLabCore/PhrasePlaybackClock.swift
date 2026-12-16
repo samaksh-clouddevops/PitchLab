@@ -38,4 +38,11 @@ public struct PhrasePlaybackClock: Sendable {
         guard isPlaying, !isSeeking, mediaTime.isFinite else { return }
         time = max(time, mediaTime)
     }
+
+    /// Sample absolute song seconds at redraw, not the last periodic notification.
+    /// AVPlayer already accounts for playback speed. Never extrapolate through a stall.
+    public func displayTime(mediaTime: Double, end: Double) -> Double {
+        guard isPlaying, !isSeeking, mediaTime.isFinite else { return time }
+        return min(end, max(time, mediaTime))
+    }
 }

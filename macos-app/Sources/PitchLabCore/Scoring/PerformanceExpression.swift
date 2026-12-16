@@ -30,13 +30,32 @@ public struct PerformanceExpression: Sendable {
 
     #if canImport(AVFoundation)
     public static func analyze(song: SongAnalysis, assets: PerformanceAssets) async throws -> Self {
+        let result = try await review(song: song, assets: assets, take: nil, previous: nil)
+        return result.expression
+    }
+
+    public static func review(song: SongAnalysis, assets: PerformanceAssets, take: PracticeSession?,
+                              previous: PracticeSession?) async throws -> (expression: Self, retests: [TechniqueRetest]) {
         // Audio decoding is optional. Keep pitch review usable on a read failure.
         let voice = try? VocalDynamics.power(url: assets.voice)
         try Task.checkCancellation()
         let stem = try? VocalDynamics.power(url: URL(fileURLWithPath: song.vocal_stem))
         try Task.checkCancellation()
-        return Self(phrases: song.phrases, singer: assets.contour, reference: song.pitch_contour,
-                    voicePower: voice ?? [], referencePower: stem ?? [])
+        let report = Self(phrases: song.phrases, singer: assets.contour, reference: song.pitch_contour,
+                          voicePower: voice ?? [], referencePower: stem ?? [])
+        guard let previous, let take, let store = try? PracticeSessionStore(),
+              let sets = try? TechniqueRetest.linkedSets(store: store, before: previous, after: take),
+              !sets.isEmpty else { return (report, []) }
+        let prior = try? store.performanceAssets(previous)
+        var power: [Double] = []
+        if let prior, sets.contains(where: { $0.kind == .swell }) {
+            power = (try? VocalDynamics.power(url: prior.voice)) ?? []
+        }
+        try Task.checkCancellation()
+        let changes = TechniqueRetest.compare(sets: sets, phrases: song.phrases, reference: song.pitch_contour,
+            referencePower: stem ?? [], before: .init(previous, contour: prior?.contour ?? [], power: power),
+            after: .init(take, contour: assets.contour, power: voice ?? []))
+        return (report, changes)
     }
     #endif
 
@@ -76,13 +95,7 @@ public struct PerformanceExpression: Sendable {
                 if end - start >= 0.85, let held, let target {
                     // Compare the pitch centers of both performances, not the raw
                     // peaks of their vibratos or the distance from a MIDI block.
-                    let third = (end - start) / 3
-                    func movement(_ points: [PitchContourPoint]) -> Double {
-                        let a = points.prefix { $0.t < start + third }
-                        let b = points.suffix(from: points.firstIndex { $0.t >= end - third } ?? points.endIndex)
-                        return PitchScorer.centsDeviation(userHz: Self.center(b), refHz: Self.center(a))
-                    }
-                    drift = movement(held) - movement(target)
+                    drift = Self.movement(held, start, end) - Self.movement(target, start, end)
                 }
                 if drift != nil || vibrato != nil || referenceVibrato != nil || entry != nil || gap != nil {
                     observations.append(Observation(note: note, driftCents: drift, vibrato: vibrato,
@@ -95,7 +108,14 @@ public struct PerformanceExpression: Sendable {
         phrases = results
     }
 
-    private static func center(_ points: ArraySlice<PitchContourPoint>) -> Double {
+    static func movement(_ points: [PitchContourPoint], _ start: Double, _ end: Double) -> Double {
+        let third = (end - start) / 3
+        let early = points.prefix { $0.t < start + third }
+        let late = points.drop { $0.t < end - third }
+        return PitchScorer.centsDeviation(userHz: center(late), refHz: center(early))
+    }
+
+    static func center(_ points: ArraySlice<PitchContourPoint>) -> Double {
         let values = points.map(\.f0).sorted()
         guard !values.isEmpty else { return 0 }
         let trim = values.count / 10
@@ -128,7 +148,7 @@ public struct PerformanceExpression: Sendable {
         return nil
     }
 
-    private struct Track {
+    struct Track {
         let frames: [PitchContourPoint]
 
         init(_ points: [PitchContourPoint], threshold: Double) {

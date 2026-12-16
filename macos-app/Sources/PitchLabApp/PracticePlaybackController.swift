@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import SwiftUI
 import PitchLabCore
 
@@ -20,8 +21,10 @@ final class PracticePlaybackController: ObservableObject {
     private var startedAt = Double.infinity
     private var finalAnchor: (host: Double, media: Double, rate: Double)?
     private var pendingCompletion: Task<Void, Never>?
+    private var endObserver: AnyCancellable?
 
     private func cancelCompletion() {
+        endObserver = nil
         pendingCompletion?.cancel()
         pendingCompletion = nil
         finalAnchor = nil
@@ -252,6 +255,7 @@ final class PracticePlaybackController: ObservableObject {
     }
 
     func pause() {
+        clock.update(mediaTime: displayTime())
         cancelCompletion()
         stopNotePreview()
         player.pause()
@@ -283,12 +287,21 @@ final class PracticePlaybackController: ObservableObject {
     }
 
     private func seek(to seconds: Double, play: Bool) {
-        guard seconds.isFinite, player.currentItem != nil else { return }
+        guard seconds.isFinite, let item = player.currentItem else { return }
         cancelCompletion()
         stopNotePreview()
         let clamped = min(max(0, seconds), duration > 0 ? duration : max(seconds, 0))
         player.pause()
         let ticket = clock.beginSeek(to: clamped, play: play)
+        // Bound the audio itself. A delayed main-queue callback must not let
+        // the next phrase sound while the roll still shows this selection.
+        item.forwardPlaybackEndTime = .invalid
+        if play, let loopRange {
+            item.forwardPlaybackEndTime = CMTime(seconds: loopRange.upperBound, preferredTimescale: 60000)
+            endObserver = NotificationCenter.default.publisher(for: AVPlayerItem.didPlayToEndTimeNotification, object: item)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in self?.updateTime(reachedEnd: true) }
+        }
         player.seek(to: CMTime(seconds: clamped, preferredTimescale: 60000), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
             Task { @MainActor [weak self] in
                 guard let self, self.clock.finishSeek(ticket, finished: finished) else { return }
@@ -296,6 +309,13 @@ final class PracticePlaybackController: ObservableObject {
                 self.player.playImmediately(atRate: Float(self.rate))
             }
         }
+    }
+
+    /// Called by the display timeline without publishing another view update.
+    func displayTime() -> Double {
+        guard isPlaying, !clock.isSeeking, finalAnchor == nil, let loopRange else { return currentTime }
+        let end = duration > 0 ? min(duration, loopRange.upperBound) : loopRange.upperBound
+        return clock.displayTime(mediaTime: player.currentTime().seconds, end: end)
     }
 
     /// Read AVPlayer's media clock directly for capture alignment. `currentTime`
@@ -318,7 +338,7 @@ final class PracticePlaybackController: ObservableObject {
         if isPlaying && !clock.isSeeking && finalAnchor == nil { player.rate = Float(rate) }
     }
 
-    private func updateTime() {
+    private func updateTime(reachedEnd: Bool = false) {
         guard isPlaying, !clock.isSeeking, finalAnchor == nil, let loopRange else { return }
         let seconds = player.currentTime().seconds
         guard seconds.isFinite else { return }
@@ -328,8 +348,10 @@ final class PracticePlaybackController: ObservableObject {
             duration = itemDuration
         }
         let end = duration > 0 ? min(duration, loopRange.upperBound) : loopRange.upperBound
-        clock.update(mediaTime: min(seconds, end))
-        guard seconds >= end else { return }
+        // The item can stop a fraction of a sample short of the requested time.
+        let finished = seconds >= end || (reachedEnd && end - seconds < 0.002)
+        clock.update(mediaTime: finished ? end : seconds)
+        guard finished else { return }
         guard let delay = captureTiming?.milliseconds, delay > 0 else {
             completePass()
             return

@@ -19,6 +19,9 @@ public final class RealtimePitchTracker: @unchecked Sendable {
     private var writeIndex = 0
     private var samplesAvailable = 0
     private var samplesSinceAnalysis = 0
+    /// Mean square of the same window as the returned pitch, read on the tap thread only.
+    private(set) var windowPower: Float = 0
+    private(set) var didAnalyzeWindow = false
 
     public init(sampleRate: Float = 48000.0, bufferSize: Int = 2048) {
         self.sampleRate = sampleRate
@@ -36,6 +39,8 @@ public final class RealtimePitchTracker: @unchecked Sendable {
     /// Accepts any positive chunk length. Returns a new estimate after each hop,
     /// and silence between hops so callers don't duplicate stale readings.
     public func process(samples: UnsafePointer<Float>, count: Int) -> (f0: Float, confidence: Float) {
+        windowPower = 0
+        didAnalyzeWindow = false
         guard count > 0 else { return (0, 0) }
         for index in 0..<count {
             ringBuffer[writeIndex] = samples[index]
@@ -45,6 +50,7 @@ public final class RealtimePitchTracker: @unchecked Sendable {
         }
         guard samplesAvailable == bufferSize, samplesSinceAnalysis >= hopSize else { return (0, 0) }
         samplesSinceAnalysis %= hopSize
+        didAnalyzeWindow = true
 
         // writeIndex points to the oldest sample once the ring is full.
         for index in 0..<bufferSize {
@@ -60,6 +66,7 @@ public final class RealtimePitchTracker: @unchecked Sendable {
             vDSP_rmsqv(base, 1, &value, vDSP_Length(bufferSize))
             return value
         }
+        windowPower = rms * rms
         // Laptop and headset mic gain varies widely. Let quieter vocals reach
         // YIN; the periodicity/confidence checks below still reject most noise.
         guard rms >= 0.0025 else { return (0, 0) }

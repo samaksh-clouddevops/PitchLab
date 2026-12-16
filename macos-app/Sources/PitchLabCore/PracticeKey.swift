@@ -58,7 +58,7 @@ public enum PracticeKey {
 }
 
 /// Saved with each scored take so a different speed, phrase group or tolerance can't earn a step.
-public struct PracticeKeyContext: Codable, Equatable, Sendable {
+public struct PracticeKeyContext: Codable, Hashable, Sendable {
     public let songID: UUID
     public let phrases: [String]
     public let steps: Int

@@ -25,13 +25,13 @@ public enum DailyPracticePlan: Sendable {
         }
     }
 
-    private static func metGoal(_ take: PracticeSession) -> Bool {
+    static func metGoal(_ take: PracticeSession) -> Bool {
         let score = take.result
         return score.feltComfortable == true && score.pitchAccuracy >= 85 && score.durationAccuracy >= 80
             && score.noteResults.allSatisfy { $0.voicedFrameCount >= 3 }
     }
 
-    private static let speeds = [0.65, 0.8, 0.9, 1.0]
+    static let speeds = [0.65, 0.8, 0.9, 1.0]
     private struct Target {
         let index: Int
         let rate: Double
